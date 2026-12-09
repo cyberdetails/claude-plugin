@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cyberdetails": {
+      "type": "http",
+      "url": "https://cyberdetails.org/mcp"
+    }
+  }
+}

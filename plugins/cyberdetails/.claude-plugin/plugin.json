@@ -1,0 +1,23 @@
+{
+  "name": "cyberdetails",
+  "version": "0.1.0",
+  "description": "Stops Claude from installing a package version with a known-exploited vulnerability, and looks up vulnerabilities with the public CyberDetails database.",
+  "author": {
+    "name": "CyberDetails",
+    "email": "contact@cyberdetails.org",
+    "url": "https://cyberdetails.org"
+  },
+  "homepage": "https://cyberdetails.org/mcp-guide",
+  "privacyPolicyUrl": "https://cyberdetails.org/privacy",
+  "license": "Apache-2.0",
+  "keywords": [
+    "security",
+    "vulnerabilities",
+    "cve",
+    "dependencies",
+    "known-exploited",
+    "supply-chain",
+    "pretooluse",
+    "mcp"
+  ]
+}

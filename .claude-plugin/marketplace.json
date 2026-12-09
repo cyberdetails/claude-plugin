@@ -1,0 +1,15 @@
+{
+  "name": "cyberdetails",
+  "owner": {
+    "name": "CyberDetails",
+    "email": "contact@cyberdetails.org"
+  },
+  "description": "CyberDetails vulnerability intelligence for Claude Code: a package install guard and an MCP connector.",
+  "plugins": [
+    {
+      "name": "cyberdetails",
+      "source": "./plugins/cyberdetails",
+      "description": "Stops Claude from installing a package version with a known-exploited vulnerability, and looks up vulnerabilities with the public CyberDetails database."
+    }
+  ]
+}

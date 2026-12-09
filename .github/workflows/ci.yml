@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: install guard tests
+    # 24.04: setup-python has no 3.9 build for Ubuntu 26.04, and 3.9 (macOS's own
+    # python3) is the oldest version the hook is tested on.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: JSON files parse
+        run: |
+          for f in .claude-plugin/marketplace.json plugins/cyberdetails/.claude-plugin/plugin.json \
+                   plugins/cyberdetails/hooks/hooks.json plugins/cyberdetails/.mcp.json; do
+            python -m json.tool "$f" > /dev/null
+          done
+      - name: unittest
+        run: python -m unittest discover -s plugins/cyberdetails/tests
