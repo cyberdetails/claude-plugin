@@ -29,9 +29,18 @@ Installs from a file are read on your machine with the same rules as cdgate:
 - `npm install` / `npm ci` without a package name: `npm-shrinkwrap.json` or
   `package-lock.json` (v1-v3), development dependencies included unless
   `--omit=dev` or `--production` is given.
-- `pnpm install`, `yarn`, `bun install`, `poetry install`, `uv sync`,
-  `pipenv sync`, `composer install`, `bundle install`: not read yet; Claude is
-  told the lockfile was not checked.
+- `pnpm install` without a package name: `pnpm-lock.yaml` (lockfile v5, v6 and
+  v9), development dependencies included unless `--prod` is given.
+- `yarn` / `yarn install`: `yarn.lock` (v1 and Berry). Every registry package
+  in the file is checked; `workspace:`, `patch:`, `file:` and git entries are
+  not registry packages and are skipped.
+- Optional dependencies are always included. A lockfile is not read, and Claude
+  is told so, when the command changes directory first, names another
+  directory or a filter (`-C`, `--filter`, `--cwd`), or installs only part of
+  the file (`pnpm install --dev`, `yarn install --production`).
+- `bun install`, `poetry install`, `uv sync`, `pipenv sync`,
+  `composer install`, `bundle install`: not read yet; Claude is told the
+  lockfile was not checked.
 
 Up to 1,000 packages per command are checked, in requests of 500. Only exact
 versions are checked (`lodash@4.17.20`, `requests==2.19.0`,

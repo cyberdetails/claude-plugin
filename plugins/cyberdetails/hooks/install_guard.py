@@ -5,8 +5,9 @@ Before Claude runs a package install that names an exact version
 (`npm install lodash@4.17.20`, `pip install requests==2.19.0`,
 `go get example.com/mod@v1.2.3`, ...), the hook asks the public CyberDetails
 API whether that version has a known vulnerability. Installs from a file are
-read locally: `pip install -r <file>` (pinned lines) and `npm install` /
-`npm ci` without package arguments (package-lock.json or npm-shrinkwrap.json).
+read locally: `pip install -r <file>` (pinned lines), `npm install` /
+`npm ci` without package arguments (package-lock.json or npm-shrinkwrap.json),
+`pnpm install` (pnpm-lock.yaml) and `yarn` / `yarn install` (yarn.lock).
 Only ecosystem, package name and version leave the machine: never the command,
 a path, file contents or the environment.
 
@@ -37,7 +38,7 @@ import urllib.request
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_API = "https://cyberdetails.org"
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
@@ -75,14 +76,13 @@ GEM_EXACT = re.compile(r"^\d+(?:\.[0-9A-Za-z]+)+$")
 COMPOSER_NAME = re.compile(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$")
 COMPOSER_EXACT = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)$")
 
-# Lockfile readers: the same rules as cdgate's (internal/parse: parseRequirements, parseNpmLock).
+# Lockfile readers: the same rules as cdgate's (internal/parse: parseRequirements, parseNpmLock,
+# parseYarnLock, parsePnpmLock).
 REQ_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*===?\s*([^\s;#]+)")
 REQ_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 CHDIR = {"cd", "pushd", "popd"}
 # Installs from a lockfile this hook does not read: reported, never silent.
 LOCKFILE_INSTALLS = {
-    ("pnpm", "install"): "pnpm-lock.yaml", ("pnpm", "i"): "pnpm-lock.yaml",
-    ("yarn", ""): "yarn.lock", ("yarn", "install"): "yarn.lock",
     ("bun", "install"): "bun.lock", ("bun", "i"): "bun.lock",
     ("poetry", "install"): "poetry.lock", ("poetry", "sync"): "poetry.lock",
     ("uv", "sync"): "uv.lock", ("pipenv", "install"): "Pipfile.lock", ("pipenv", "sync"): "Pipfile.lock",
@@ -90,13 +90,24 @@ LOCKFILE_INSTALLS = {
     ("bundle", ""): "Gemfile.lock",
 }
 
+# yarn.lock entry header (cdgate devgraph.go yarnPattern / yarnAlias). Go's \s is [\t\n\f\r ].
+YARN_PATTERN = re.compile(r'^[\t\n\f\r ]?\\?"?([^\t\n\f\r ]+?)@(?:([^\t\n\f\r ]+?):)?(.+?)\\?"?:?$')
+YARN_ALIAS = re.compile(r"^npm:((?:@[^/]+/)?[^@]+)@(.+)$")
+# pnpm v9 and later record dev/prod per importer and the graph under `snapshots:`.
+PNPM_V9 = re.compile(r"^lockfileVersion:[\t\n\f\r ]*['\"]?(9|[1-9][0-9])\.", re.MULTILINE)
+PNPM_LOCKFILE = re.compile(r"^lockfileVersion:", re.MULTILINE)
+YARN_LOCKFILE = re.compile(r"^(# yarn lockfile v1|__metadata:)[\t\r ]*$", re.MULTILINE)
+# pnpm and yarn take global flags before the subcommand (`pnpm -C dir install`).
+LEADING_VALUE_FLAGS = {"-C", "--dir", "--filter", "-F", "--filter-prod", "--cwd"}
+
 # Server text that is echoed back to Claude or the user.
 CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
 ADVISORY_ID = re.compile(r"^[A-Z][A-Z0-9]{1,15}-[A-Za-z0-9._-]{1,48}$")  # GHSA-, PYSEC-, GO-, MAL-, ...
 CVE_PAGE = re.compile(r"^/cve/CVE-\d{4}-\d{4,}$")
 
 NPM_VALUE_FLAGS = {"--prefix", "--registry", "--tag", "-w", "--workspace", "--filter", "-C", "--dir",
-                   "--cache", "--userconfig", "--omit", "--include", "--install-strategy"}
+                   "--cache", "--userconfig", "--omit", "--include", "--install-strategy",
+                   "-F", "--filter-prod", "--cwd"}
 PIP_VALUE_FLAGS = {"-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url",
                    "--extra-index-url", "-f", "--find-links", "-t", "--target", "--prefix", "--root",
                    "--trusted-host", "--platform", "--python-version", "--implementation", "--abi",
@@ -461,6 +472,243 @@ def npm_lock_packages(text: str, include_dev: bool) -> Optional[List[Package]]:
     return out
 
 
+def go_lines(text: str) -> List[str]:
+    """Lines as Go's bufio.Scanner splits them: on \\n, one trailing \\r dropped."""
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
+def yarn_lock_packages(text: str) -> Optional[List[Package]]:
+    """yarn.lock v1 and berry -> every registry package, dev included; None if it is not a yarn.lock.
+
+    cdgate's readYarnEntries: blocks with a protocol other than npm (workspace,
+    patch, file, link, git, ...) are skipped, an npm alias reports the real package.
+    """
+    if not YARN_LOCKFILE.search(text):
+        return None
+    out: List[Package] = []
+    current: Optional[List[str]] = None  # [name, version]
+    entries: List[List[str]] = []
+    skip = False
+    for raw in go_lines(text):
+        if raw == "" or raw[0] == "#":
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        line = line[1:] if line.startswith('"') else line
+        if indent == 0:
+            current, skip = None, False
+            if line.startswith("__metadata"):
+                skip = True
+                continue
+            m = YARN_PATTERN.match(line.split(", ")[0])
+            if m is None or (m.group(2) or "") not in ("", "npm"):
+                skip = True
+                continue
+            name = m.group(1)
+            alias = YARN_ALIAS.match("npm:" + m.group(3))
+            if m.group(2) == "npm" and alias:
+                name = alias.group(1)
+            current = [name, ""]
+            entries.append(current)
+            continue
+        if current is not None and not skip and indent == 2 and line.startswith("version"):
+            fields = line.replace(":", " ").replace('"', " ").split()
+            if len(fields) >= 2:
+                current[1] = fields[1]
+    for name, version in entries:
+        n, v = clean(name, 214), clean(version, 100)
+        if n and v:
+            out.append(("npm", n, v))
+    return out
+
+
+def pnpm_key(key: str) -> Tuple[str, str]:
+    """cdgate's pnpmKey: a `packages:`/`snapshots:` key -> (name, version), ("", "") if not a registry version.
+    v5 `/lodash/4.17.21`, v6 `/lodash@4.17.21(peer@1)`, v9 `lodash@4.17.21`."""
+    key = key.strip()
+    key = (key[:-1] if key.endswith(":") else key).strip("'\"")
+    key = key[1:] if key.startswith("/") else key
+    if key.startswith("@"):
+        i = key.find("/")
+        if i < 0:
+            return "", ""
+        j = next((n for n, c in enumerate(key[i + 1:]) if c in "@/"), -1)
+        if j < 0:
+            return "", ""
+        name, rest = key[:i + 1 + j], key[i + 1 + j:]
+    else:
+        j = next((n for n, c in enumerate(key) if c in "@/"), -1)
+        if j <= 0:
+            return "", ""
+        name, rest = key[:j], key[j:]
+    version = rest[1:]
+    cut = next((n for n, c in enumerate(version) if c in "(_"), -1)
+    if cut > 0:
+        version = version[:cut]
+    if not version or ":" in version or "/" in version:
+        return "", ""  # tarball / git / link dependency, not a registry version
+    return name, version
+
+
+class YNode:
+    """cdgate's ynode: a minimal block-YAML mapping; nothing is ever evaluated."""
+    __slots__ = ("val", "kids", "keys")
+
+    def __init__(self, val: str = "") -> None:
+        self.val = val
+        self.kids: Dict[str, "YNode"] = {}
+        self.keys: List[str] = []
+
+    def get(self, key: str) -> Optional["YNode"]:
+        return self.kids.get(key)
+
+
+def yaml_unquote(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] in "'\"" and s[-1] == s[0]:
+        return s[1:-1]
+    return s
+
+
+def yaml_key(t: str) -> Optional[Tuple[str, str]]:
+    if not t:
+        return None
+    if t[0] in "'\"":
+        end = t.find(t[0], 1)
+        if end < 0 or not t[end + 1:].startswith(":"):
+            return None
+        return t[1:end], t[end + 2:].strip()
+    if t.endswith(":"):
+        return t[:-1], ""
+    i = t.find(": ")
+    if i > 0:
+        return t[:i], t[i + 2:].strip()
+    return None
+
+
+def read_yaml_map(text: str) -> Optional[YNode]:
+    """cdgate's readYAMLMap; None if nested deeper than 64."""
+    root = YNode()
+    stack: List[Tuple[int, YNode]] = [(-1, root)]
+    for line in go_lines(text):
+        t = line.strip()
+        if not t or t.startswith("#") or t == "---" or t.startswith("- ") or t == "-":
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        kv = yaml_key(t)
+        if kv is None:
+            continue
+        key, rest = kv
+        while len(stack) > 1 and stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1]
+        node = YNode(yaml_unquote(rest))
+        if key not in parent.kids:
+            parent.keys.append(key)
+        parent.kids[key] = node
+        if rest == "":
+            stack.append((indent, node))
+        if len(stack) > 64:
+            return None
+    return root
+
+
+def trim_peers(version: str) -> str:
+    i = version.find("(")
+    return version[:i] if i > 0 else version
+
+
+def pnpm_v9_packages(doc: YNode, include_dev: bool) -> List[Package]:
+    """cdgate's parsePnpmV9 (Trivy parseV9): roots from `importers:`, the graph from
+    `snapshots:`; a package not reachable from a production root is dev."""
+    direct_prod, direct_dev = set(), set()
+    importers = doc.get("importers")
+    for ik in importers.keys if importers else []:
+        im = importers.kids[ik]
+        for section, target in (("devDependencies", direct_dev), ("dependencies", direct_prod)):
+            deps = im.get(section)
+            for name in deps.keys if deps else []:
+                version = deps.kids[name].val
+                vn = deps.kids[name].get("version")
+                if vn is not None:
+                    version = vn.val
+                target.add(name + "@" + trim_peers(version))
+    pkgs, snaps = doc.get("packages"), doc.get("snapshots")
+    if snaps is None:
+        return []
+    nodes: Dict[str, dict] = {}
+    for sk in snaps.keys:
+        name, version = pnpm_key(sk)
+        if not name:
+            continue
+        ident = name + "@" + version
+        sn = snaps.kids[sk]
+        deps: List[str] = []
+        for section in ("optionalDependencies", "dependencies"):
+            d = sn.get(section)
+            for dn in d.keys if d else []:
+                dv = d.kids[dn].val
+                if pkgs is not None and pkgs.get(dn + "@" + trim_peers(dv)) is None:
+                    continue  # not installed (Trivy checks the packages section)
+                deps.append(dn + "@" + dv)
+        nodes[sk] = {"name": name, "version": version, "deps": deps, "dev": ident not in direct_prod}
+    keys = sorted(nodes)
+    visited = set()
+    for k in keys:  # everything reachable from a production node is production
+        if nodes[k]["dev"]:
+            continue
+        todo = [k]
+        while todo:
+            cur = todo.pop()
+            if cur in visited or cur not in nodes:
+                continue
+            visited.add(cur)
+            nodes[cur]["dev"] = False
+            todo.extend(nodes[cur]["deps"])
+    out: List[Package] = []
+    for k in keys:
+        n = nodes[k]
+        if n["dev"] and not include_dev:
+            continue
+        name, version = clean(n["name"], 214), clean(n["version"], 100)
+        if name and version:
+            out.append(("npm", name, version))
+    return out
+
+
+def pnpm_lock_packages(text: str, include_dev: bool) -> Optional[List[Package]]:
+    """pnpm-lock.yaml v5, v6, v9 -> packages; None if it is not a pnpm lockfile or cannot be read."""
+    if not PNPM_LOCKFILE.search(text):
+        return None
+    if PNPM_V9.search(text):
+        doc = read_yaml_map(text)
+        return None if doc is None else pnpm_v9_packages(doc, include_dev)
+    out: List[Package] = []
+    in_packages = False
+    current: Optional[Package] = None
+    dev = False
+    for line in go_lines(text):  # v5, v6: keys under `packages:`, `dev: true` per package
+        if line == "":
+            continue
+        if line[0] != " " or (line.startswith("  ") and not line.startswith("   ")
+                                and in_packages and line.strip().endswith(":")):
+            if current is not None and (not dev or include_dev):
+                out.append(current)
+            current, dev = None, False
+            if line[0] != " ":
+                in_packages = line.strip() == "packages:"
+                continue
+            name, version = pnpm_key(line)
+            n, v = clean(name, 214), clean(version, 100)
+            current = ("npm", n, v) if n and v else None
+            continue
+        if in_packages and current is not None and line.strip() == "dev: true":
+            dev = True
+    if current is not None and (not dev or include_dev):
+        out.append(current)
+    return out
+
+
 def from_requirements(base: Optional[str], files: List[str], found: List[Package],
                       skipped: List[Unchecked]) -> None:
     for name in files:
@@ -514,6 +762,51 @@ def from_npm_lock(base: Optional[str], args: List[str], found: List[Package],
     skipped.append(("npm", "package-lock.json", "no lockfile: versions are chosen at install time, not checked"))
 
 
+PNPM_LOCATION_FLAGS = {"-C", "--dir", "--filter", "-F", "--filter-prod", "-g", "--global"}
+YARN_LOCATION_FLAGS = {"--cwd"}
+
+
+def from_pnpm_yarn_lock(prog: str, base: Optional[str], args: List[str], found: List[Package],
+                        skipped: List[Unchecked]) -> None:
+    """`pnpm install` and `yarn` / `yarn install` install the lockfile, dev dependencies included."""
+    lockfile = "pnpm-lock.yaml" if prog == "pnpm" else "yarn.lock"
+    flags = {a.split("=", 1)[0] for a in args}
+    if base is None:
+        skipped.append(("npm", lockfile, "not read: the command changes directory first"))
+        return
+    if flags & (PNPM_LOCATION_FLAGS if prog == "pnpm" else YARN_LOCATION_FLAGS):
+        skipped.append(("npm", lockfile, "not read: another directory, a filter or a global install is named"))
+        return
+    prod_only = bool(flags & {"--prod", "-P", "--production"})
+    if (prog == "pnpm" and flags & {"--dev", "-D"}) or (prog == "yarn" and prod_only):
+        # yarn.lock does not mark dev packages (cdgate needs package.json and the graph);
+        # pnpm --dev installs only them. Reading every package could block one that is not installed.
+        skipped.append(("npm", lockfile, "not read: this install leaves part of the lockfile out"))
+        return
+    text, why = read_local(base, lockfile)
+    if text is None:
+        skipped.append(("npm", lockfile, f"no {lockfile} in this directory, not checked"
+                        if why == "file not found, not read" else why))
+        return
+    pkgs = (pnpm_lock_packages(text, include_dev=not prod_only) if prog == "pnpm"
+            else yarn_lock_packages(text))
+    if pkgs is None:
+        skipped.append(("npm", lockfile, f"not a lockfile {prog} writes, not read"))
+        return
+    found.extend(pkgs)
+
+
+def hoist_subcommand(rest: List[str]) -> List[str]:
+    """`pnpm -C dir install x` -> `install -C dir x`: global flags move after the subcommand."""
+    lead: List[str] = []
+    i = 0
+    while i < len(rest) and rest[i].startswith("-"):
+        take = 2 if rest[i] in LEADING_VALUE_FLAGS else 1
+        lead.extend(rest[i:i + take])
+        i += take
+    return rest[i:i + 1] + lead + rest[i + 1:] if i < len(rest) else [""] + lead
+
+
 def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Package], List[Unchecked], bool]:
     """(packages to query, packages not checked, whether an install was seen).
     `cwd` is the directory relative file names are read from (Claude Code's `cwd`)."""
@@ -539,12 +832,18 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
             prog, rest = "pip", rest[2:]
         if prog == "uv" and rest[:1] == ["pip"]:
             prog, rest = "pip", rest[1:]
+        if prog in ("pnpm", "yarn"):
+            rest = hoist_subcommand(rest)
         sub = rest[0] if rest else ""
         args = rest[1:]
         if prog == "npm" and (sub == "ci" or (sub in ("install", "i", "in") and not package_args(args))):
             seen = True
             from_npm_lock(base, args, found, skipped)
-        elif (prog, sub) in LOCKFILE_INSTALLS and not (prog in ("pnpm", "bun") and package_args(args)):
+        elif (prog == "pnpm" and sub in ("install", "i") and not package_args(args)) or \
+                (prog == "yarn" and sub in ("", "install")):
+            seen = True
+            from_pnpm_yarn_lock(prog, base, args, found, skipped)
+        elif (prog, sub) in LOCKFILE_INSTALLS and not (prog == "bun" and package_args(args)):
             seen = True
             lockfile = LOCKFILE_INSTALLS[(prog, sub)]
             skipped.append(("", lockfile, "installs from this lockfile, which this hook does not read"))

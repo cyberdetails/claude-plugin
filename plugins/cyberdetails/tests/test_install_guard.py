@@ -130,6 +130,114 @@ LOCK_V3_ALL = [("npm", "@scope/pkg", "1.0.0"), ("npm", "b", "2.0.0"), ("npm", "f
                ("npm", "jest", "29.0.0"), ("npm", "lodash", "4.17.20")]
 
 
+# cdgate's TestPnpmLock v9 case (internal/parse/parse_test.go).
+PNPM_V9 = """lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      express:
+        specifier: ^4.18.0
+        version: 4.18.2
+    devDependencies:
+      '@types/node':
+        specifier: ^20
+        version: 20.0.0
+    optionalDependencies:
+      fsevents:
+        specifier: ^2
+        version: 2.3.3
+
+packages:
+
+  express@4.18.2:
+    resolution: {integrity: a}
+  body-parser@1.20.1:
+    resolution: {integrity: b}
+  '@types/node@20.0.0':
+    resolution: {integrity: c}
+  undici-types@5.26.5:
+    resolution: {integrity: d}
+  fsevents@2.3.3:
+    resolution: {integrity: e}
+
+snapshots:
+
+  express@4.18.2:
+    dependencies:
+      body-parser: 1.20.1
+
+  body-parser@1.20.1: {}
+
+  '@types/node@20.0.0':
+    dependencies:
+      undici-types: 5.26.5
+
+  undici-types@5.26.5: {}
+
+  fsevents@2.3.3: {}
+"""
+PNPM_V9_PROD = [("npm", "body-parser", "1.20.1"), ("npm", "express", "4.18.2")]
+PNPM_V9_ALL = [("npm", "@types/node", "20.0.0"), ("npm", "body-parser", "1.20.1"), ("npm", "express", "4.18.2"),
+               ("npm", "fsevents", "2.3.3"), ("npm", "undici-types", "5.26.5")]
+YARN_BERRY = ('__metadata:\n  version: 8\n\n"lodash@npm:^4.17.0, lodash@npm:^4.17.15":\n  version: 4.17.21\n\n'
+              '"esbuild@npm:esbuild-wasm@^0.23.0":\n  version: 0.23.0\n\n'
+              '"resolve@patch:resolve@npm%3A^1.20.0#~builtin<compat/resolve>":\n  version: 1.22.8\n\n'
+              '"jest@npm:^29.0.0":\n  version: 29.7.0\n\n"app@workspace:.":\n  version: 0.0.0-use.local\n')
+
+
+def pkgs(*specs):
+    return [("npm",) + tuple(s.rsplit("@", 1)) for s in specs]
+
+
+class PnpmYarnReaderTests(unittest.TestCase):
+    """cdgate's TestPnpmLock / TestYarnLockV1AndBerry / TestYarnAliasReportsTheRealPackage, ported."""
+
+    def test_pnpm_v6_skips_dev_only_when_asked(self):
+        v6 = ("lockfileVersion: '6.0'\n\npackages:\n\n  /lodash@4.17.21:\n    resolution: {integrity: x}\n"
+              "    dev: false\n\n  /jest@29.0.0:\n    dev: true\n\n  /@babel/core@7.0.0(supports-color@5.5.0):\n"
+              "    dev: false\n")
+        self.assertEqual(g.pnpm_lock_packages(v6, False), pkgs("lodash@4.17.21", "@babel/core@7.0.0"))
+        self.assertEqual(g.pnpm_lock_packages(v6, True),
+                         pkgs("lodash@4.17.21", "jest@29.0.0", "@babel/core@7.0.0"))
+
+    def test_pnpm_v9_dev_comes_from_importers_and_the_graph(self):
+        self.assertEqual(g.pnpm_lock_packages(PNPM_V9, False), PNPM_V9_PROD)
+        self.assertEqual(g.pnpm_lock_packages(PNPM_V9, True), PNPM_V9_ALL)
+        # An edge to a package missing from `packages:` is not installed and not followed (Trivy).
+        ghost = PNPM_V9.replace("      body-parser: 1.20.1\n", "      body-parser: 1.20.1\n      ghost: 1.0.0\n") \
+            + "\n  ghost@1.0.0: {}\n"
+        self.assertEqual(g.pnpm_lock_packages(ghost, False), PNPM_V9_PROD)
+        self.assertIn(("npm", "ghost", "1.0.0"), g.pnpm_lock_packages(ghost, True))
+
+    def test_pnpm_v5_keys_peers_and_tarballs(self):
+        v5 = ("lockfileVersion: 5.4\n\npackages:\n\n  /lodash/4.17.21:\n    dev: false\n\n"
+              "  /@babel/core/7.0.0_supports-color@5.5.0:\n    dev: false\n")
+        self.assertEqual(g.pnpm_lock_packages(v5, False), pkgs("lodash@4.17.21", "@babel/core@7.0.0"))
+        odd = ("packages:\n\n  /@scope/pkg/1.2.3_@types+node@20.0.0:\n    dev: false\n\n"
+               "  tarball@https://x/y.tgz:\n    resolution: {}\n")
+        self.assertIsNone(g.pnpm_lock_packages(odd, True))  # no lockfileVersion: not read, never "clean"
+        self.assertEqual(g.pnpm_lock_packages("lockfileVersion: 5.4\n" + odd, True), pkgs("@scope/pkg@1.2.3"))
+
+    def test_pnpm_nesting_cap(self):
+        deep = "lockfileVersion: '9.0'\n" + "".join(" " * i + f"k{i}:\n" for i in range(70))
+        self.assertIsNone(g.pnpm_lock_packages(deep, True))
+
+    def test_yarn_v1_berry_alias_and_protocols(self):
+        v1 = ('# yarn lockfile v1\n\nlodash@^4.17.0, lodash@^4.17.15:\n  version "4.17.15"\n  resolved "x"\n\n'
+              '"@babel/core@^7.0.0":\n  version "7.0.0"\n\nlocal@file:../local:\n  version "1.0.0"\n')
+        self.assertEqual(g.yarn_lock_packages(v1), pkgs("lodash@4.17.15", "@babel/core@7.0.0"))
+        # patch: and workspace: blocks are not registry packages; the alias reports esbuild-wasm.
+        self.assertEqual(g.yarn_lock_packages(YARN_BERRY),
+                         pkgs("lodash@4.17.21", "esbuild-wasm@0.23.0", "jest@29.7.0"))
+        self.assertIsNone(g.yarn_lock_packages('lodash@^4:\n  version "4.17.15"\n'))
+
+    def test_control_characters_are_dropped(self):
+        self.assertEqual(g.yarn_lock_packages('# yarn lockfile v1\n\nev\x1bil@^1:\n  version "1.0.0"\n'
+                                              'ok@^1:\n  version "1.0.0"\n'), pkgs("ok@1.0.0"))
+
+
 class LockfileTests(unittest.TestCase):
     """Installs from a file: read locally with cdgate's rules (internal/parse)."""
 
@@ -222,9 +330,53 @@ class LockfileTests(unittest.TestCase):
         self.assertEqual(self.targets("npm ci")[1],
                          [("npm", "package-lock.json", "not a lockfile npm writes, not read")])
 
+    def test_pnpm_install_reads_the_lockfile(self):
+        self.write("pnpm-lock.yaml", PNPM_V9)
+        for command, want in (("pnpm install", PNPM_V9_ALL), ("pnpm i --frozen-lockfile", PNPM_V9_ALL),
+                              ("pnpm -r install", PNPM_V9_ALL), ("pnpm install --prod", PNPM_V9_PROD),
+                              ("pnpm install -P", PNPM_V9_PROD), ("sudo pnpm install --production", PNPM_V9_PROD)):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), (want, []))
+        self.assertEqual(self.targets("pnpm install zod@3.22.4")[0], [("npm", "zod", "3.22.4")])
+
+    def test_yarn_install_reads_the_lockfile(self):
+        self.write("yarn.lock", YARN_BERRY)
+        want = pkgs("lodash@4.17.21", "esbuild-wasm@0.23.0", "jest@29.7.0")
+        for command in ("yarn", "yarn install", "yarn --frozen-lockfile", "yarn install --immutable"):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), (want, []))
+        self.assertEqual(self.targets("yarn --cwd sub add left-pad@1.3.0")[0], [("npm", "left-pad", "1.3.0")])
+
+    def test_pnpm_yarn_lockfile_problems_are_reported(self):
+        cases = {"pnpm install": ("npm", "pnpm-lock.yaml", "no pnpm-lock.yaml in this directory, not checked"),
+                 "yarn": ("npm", "yarn.lock", "no yarn.lock in this directory, not checked"),
+                 "cd sub && pnpm install": ("npm", "pnpm-lock.yaml", "not read: the command changes directory first"),
+                 "pnpm -C sub install": ("npm", "pnpm-lock.yaml",
+                                         "not read: another directory, a filter or a global install is named"),
+                 "pnpm install --filter app": ("npm", "pnpm-lock.yaml",
+                                               "not read: another directory, a filter or a global install is named"),
+                 "yarn --cwd sub": ("npm", "yarn.lock",
+                                    "not read: another directory, a filter or a global install is named"),
+                 "pnpm install -D": ("npm", "pnpm-lock.yaml", "not read: this install leaves part of the lockfile out"),
+                 "yarn install --production": ("npm", "yarn.lock",
+                                               "not read: this install leaves part of the lockfile out")}
+        for command, want in cases.items():
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), ([], [want]))
+        self.write("pnpm-lock.yaml", "packages:\n  /a/1.0.0:\n")
+        self.write("yarn.lock", "{}")
+        self.assertEqual(self.targets("pnpm install")[1],
+                         [("npm", "pnpm-lock.yaml", "not a lockfile pnpm writes, not read")])
+        self.assertEqual(self.targets("yarn install")[1], [("npm", "yarn.lock", "not a lockfile yarn writes, not read")])
+
     def test_other_lockfile_installs_are_reported_not_silent(self):
-        for command, lockfile in (("pnpm install", "pnpm-lock.yaml"), ("yarn", "yarn.lock"),
-                                  ("yarn install --frozen-lockfile", "yarn.lock"), ("bun install", "bun.lock"),
+        for command, lockfile in (("bun install", "bun.lock"),
                                   ("poetry install", "poetry.lock"), ("uv sync", "uv.lock"),
                                   ("pipenv sync", "Pipfile.lock"), ("composer install", "composer.lock"),
                                   ("bundle install", "Gemfile.lock")):
@@ -234,6 +386,7 @@ class LockfileTests(unittest.TestCase):
                 self.assertEqual(found, [])
                 self.assertEqual(skipped, [("", lockfile, "installs from this lockfile, which this hook does not read")])
         self.assertEqual(self.targets("pnpm add zod@3.22.4")[0], [("npm", "zod", "3.22.4")])
+        self.assertEqual(self.targets("yarn build")[2], False)
 
 
 class BatchTests(unittest.TestCase):
@@ -472,6 +625,18 @@ class EndToEndTests(unittest.TestCase):
         _, _, body = self.requests[0]
         self.assertEqual(sorted((x["ecosystem"], x["name"], x["version"]) for x in body["packages"]), LOCK_V3_PROD)
         self.assertEqual(set(body), {"packages", "block_at", "block_unknown"})
+        self.assertTrue(all(set(x) == {"ecosystem", "name", "version"} for x in body["packages"]))
+        self.assertNotIn("secret-project", json.dumps(body))
+
+    def test_pnpm_lockfile_sends_only_package_identity(self):
+        with tempfile.TemporaryDirectory(prefix="secret-project-") as d:
+            with open(os.path.join(d, "pnpm-lock.yaml"), "w") as f:
+                f.write(PNPM_V9)
+            p = self.run_hook({"tool_name": "Bash", "cwd": d, "tool_input": {"command": "pnpm install --prod"}})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        _, _, body = self.requests[0]
+        self.assertEqual(sorted((x["ecosystem"], x["name"], x["version"]) for x in body["packages"]), PNPM_V9_PROD)
         self.assertTrue(all(set(x) == {"ecosystem", "name", "version"} for x in body["packages"]))
         self.assertNotIn("secret-project", json.dumps(body))
 
