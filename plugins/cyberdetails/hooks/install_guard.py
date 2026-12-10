@@ -7,7 +7,8 @@ Before Claude runs a package install that names an exact version
 API whether that version has a known vulnerability. Installs from a file are
 read locally: `pip install -r <file>` (pinned lines), `npm install` /
 `npm ci` without package arguments (package-lock.json or npm-shrinkwrap.json),
-`pnpm install` (pnpm-lock.yaml) and `yarn` / `yarn install` (yarn.lock).
+`pnpm install` (pnpm-lock.yaml), `yarn` / `yarn install` (yarn.lock) and
+`poetry install` / `poetry sync` (poetry.lock).
 Only ecosystem, package name and version leave the machine: never the command,
 a path, file contents or the environment.
 
@@ -38,7 +39,7 @@ import urllib.request
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_API = "https://cyberdetails.org"
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
@@ -84,7 +85,6 @@ CHDIR = {"cd", "pushd", "popd"}
 # Installs from a lockfile this hook does not read: reported, never silent.
 LOCKFILE_INSTALLS = {
     ("bun", "install"): "bun.lock", ("bun", "i"): "bun.lock",
-    ("poetry", "install"): "poetry.lock", ("poetry", "sync"): "poetry.lock",
     ("uv", "sync"): "uv.lock", ("pipenv", "install"): "Pipfile.lock", ("pipenv", "sync"): "Pipfile.lock",
     ("composer", "install"): "composer.lock", ("bundle", "install"): "Gemfile.lock",
     ("bundle", ""): "Gemfile.lock",
@@ -99,6 +99,19 @@ PNPM_LOCKFILE = re.compile(r"^lockfileVersion:", re.MULTILINE)
 YARN_LOCKFILE = re.compile(r"^(# yarn lockfile v1|__metadata:)[\t\r ]*$", re.MULTILINE)
 # pnpm and yarn take global flags before the subcommand (`pnpm -C dir install`).
 LEADING_VALUE_FLAGS = {"-C", "--dir", "--filter", "-F", "--filter-prod", "--cwd"}
+# Go's unicode.IsSpace (strings.TrimSpace); Python's str.strip() also removes U+001C-U+001F.
+GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" \
+           "\u2028\u2029\u202f\u205f\u3000"
+TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+TOML_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+TOML_MAX_DEPTH = 64
+# poetry (cleo) options: long names may be shortened to any unambiguous prefix (`--dir`), short
+# ones bundled and given a value in the same token (`-nC/path`). Measured with poetry 2.1.3.
+POETRY_LONG_OPTIONS = {"with", "sync", "no-root", "no-directory", "dry-run", "extras", "all-extras",
+                       "all-groups", "compile", "help", "quiet", "version", "ansi", "no-ansi",
+                       "no-interaction", "no-plugins", "no-cache", "verbose"}
+POETRY_LOCATION = ("directory", "project")
+POETRY_PART = ("without", "only", "only-root", "no-dev")  # no-dev: poetry 1.x
 
 # Server text that is echoed back to Claude or the user.
 CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
@@ -368,11 +381,13 @@ def uvx_to_pip(spec: str) -> str:
 # ---------------------------------------------------------------- lockfiles
 
 def clean(value: object, limit: int) -> Optional[str]:
-    """cdgate's clean(): trimmed, non-empty, within the limit, no control characters."""
+    """cdgate's clean(): trimmed (Go's strings.TrimSpace), non-empty, at most `limit` UTF-8
+    bytes, no character below U+0020 and no U+007F."""
     if not isinstance(value, str):
         return None
-    value = value.strip()
-    if not value or len(value) > limit or any(unicodedata.category(c) == "Cc" for c in value):
+    value = value.strip(GO_SPACE)
+    if not value or len(value.encode("utf-8", "surrogatepass")) > limit or \
+            any(c < " " or c == "\x7f" for c in value):
         return None
     return value
 
@@ -709,6 +724,308 @@ def pnpm_lock_packages(text: str, include_dev: bool) -> Optional[List[Package]]:
     return out
 
 
+class TomlError(ValueError):
+    pass
+
+
+class TomlReader:
+    """The part of TOML 1.0 that poetry writes: tables, arrays of tables, single-line strings,
+    booleans, arrays and inline tables, with TOML's rules on redefinition. Anything else
+    (numbers, dates, multi-line strings, dotted keys) raises TomlError: the file is then
+    reported as not read. Used only where tomllib is missing (Python 3.9, 3.10)."""
+
+    def __init__(self, text: str) -> None:
+        self.s, self.i = text, 0
+        self.root: dict = {}
+        self.explicit: set = set()  # ids of tables opened by a header
+        self.frozen: set = set()    # ids of arrays and inline tables written as values
+        self.aot: set = set()       # ids of arrays made by [[header]]
+        self.keep: list = []        # keeps every object alive so ids stay unique
+
+    def fail(self) -> None:
+        raise TomlError(self.i)
+
+    def peek(self) -> str:
+        return self.s[self.i] if self.i < len(self.s) else ""
+
+    def ws(self) -> None:
+        while self.peek() in (" ", "\t") and self.peek():
+            self.i += 1
+
+    def comment_eol(self) -> None:
+        """Optional comment, then a newline or the end of the file."""
+        self.ws()
+        if self.peek() == "#":
+            self.i += 1
+            while self.i < len(self.s) and self.s[self.i] != "\n":
+                c = self.s[self.i]
+                if c == "\r" and self.s.startswith("\r\n", self.i):
+                    break
+                if (c < " " and c != "\t") or c == "\x7f":
+                    self.fail()
+                self.i += 1
+        if self.s.startswith("\r\n", self.i):
+            self.i += 2
+        elif self.peek() == "\n":
+            self.i += 1
+        elif self.i < len(self.s):
+            self.fail()
+
+    def ws_newlines(self) -> None:
+        while True:
+            self.ws()
+            if self.peek() in ("#", "\n", "\r") and self.peek():
+                self.comment_eol()
+            else:
+                return
+
+    def document(self) -> dict:
+        table = self.root
+        while True:
+            self.ws()
+            c = self.peek()
+            if c == "":
+                return self.root
+            if c == "[":
+                table = self.header()
+            elif c not in ("#", "\n", "\r"):
+                self.keyval(table)
+            self.comment_eol()
+
+    def new(self, obj, *marks: set):
+        self.keep.append(obj)
+        for m in marks:
+            m.add(id(obj))
+        return obj
+
+    def header(self) -> dict:
+        aot = self.s.startswith("[[", self.i)
+        self.i += 2 if aot else 1
+        self.ws()
+        keys = [self.key()]
+        self.ws()
+        while self.peek() == ".":
+            self.i += 1
+            self.ws()
+            keys.append(self.key())
+            self.ws()
+        close = "]]" if aot else "]"
+        if not self.s.startswith(close, self.i):
+            self.fail()
+        self.i += len(close)
+        t = self.root
+        for k in keys[:-1]:
+            v = t.get(k)
+            if k not in t:
+                t[k] = v = self.new({})
+            elif isinstance(v, list) and id(v) in self.aot:
+                v = v[-1]
+            elif not isinstance(v, dict) or id(v) in self.frozen:
+                self.fail()
+            t = v
+        last = keys[-1]
+        if aot:
+            if last not in t:
+                t[last] = self.new([], self.aot)
+            elif not (isinstance(t[last], list) and id(t[last]) in self.aot):
+                self.fail()
+            table = self.new({}, self.explicit)
+            t[last].append(table)
+            return table
+        if last not in t:
+            t[last] = self.new({})
+        table = t[last]
+        if not isinstance(table, dict) or id(table) in self.explicit or id(table) in self.frozen:
+            self.fail()
+        self.explicit.add(id(table))
+        return table
+
+    def keyval(self, table: dict) -> None:
+        k = self.key()
+        self.ws()
+        if self.peek() != "=" or k in table:  # a dotted key also stops here
+            self.fail()
+        self.i += 1
+        self.ws()
+        table[k] = self.value(0)
+
+    def key(self) -> str:
+        c = self.peek()
+        if c == '"':
+            return self.basic_string()
+        if c == "'":
+            return self.literal_string()
+        m = TOML_BARE_KEY.match(self.s, self.i)
+        if m is None:
+            self.fail()
+        self.i = m.end()
+        return m.group()
+
+    def value(self, depth: int):
+        if depth > TOML_MAX_DEPTH:
+            self.fail()
+        c = self.peek()
+        if c == '"':
+            return self.basic_string()
+        if c == "'":
+            return self.literal_string()
+        if c == "[":
+            return self.array(depth)
+        if c == "{":
+            return self.inline_table(depth)
+        for word, v in (("true", True), ("false", False)):
+            if self.s.startswith(word, self.i):
+                self.i += len(word)
+                return v
+        self.fail()
+
+    def basic_string(self) -> str:
+        if self.s.startswith('"""', self.i):
+            self.fail()
+        self.i += 1
+        out: List[str] = []
+        while True:
+            c = self.peek()
+            if c == "":
+                self.fail()
+            if c == '"':
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                e = self.s[self.i + 1:self.i + 2]
+                if e in TOML_ESCAPES:
+                    out.append(TOML_ESCAPES[e])
+                    self.i += 2
+                    continue
+                n = {"u": 4, "U": 8}.get(e)
+                h = self.s[self.i + 2:self.i + 2 + n] if n else ""
+                if not n or len(h) != n or any(x not in "0123456789abcdefABCDEF" for x in h):
+                    self.fail()
+                cp = int(h, 16)
+                if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                    self.fail()
+                out.append(chr(cp))
+                self.i += 2 + n
+                continue
+            if (c < " " and c != "\t") or c == "\x7f":
+                self.fail()
+            out.append(c)
+            self.i += 1
+
+    def literal_string(self) -> str:
+        if self.s.startswith("'''", self.i):
+            self.fail()
+        j = self.i + 1
+        while j < len(self.s) and self.s[j] != "'":
+            if (self.s[j] < " " and self.s[j] != "\t") or self.s[j] == "\x7f":
+                self.fail()
+            j += 1
+        if j >= len(self.s):
+            self.fail()
+        v, self.i = self.s[self.i + 1:j], j + 1
+        return v
+
+    def array(self, depth: int) -> list:
+        self.i += 1
+        out = self.new([], self.frozen)
+        while True:
+            self.ws_newlines()
+            if self.peek() == "]":
+                self.i += 1
+                return out
+            out.append(self.value(depth + 1))
+            self.ws_newlines()
+            c = self.peek()
+            self.i += 1
+            if c == "]":
+                return out
+            if c != ",":
+                self.fail()
+
+    def inline_table(self, depth: int) -> dict:
+        self.i += 1
+        out = self.new({}, self.frozen)
+        self.ws()
+        if self.peek() == "}":
+            self.i += 1
+            return out
+        while True:
+            self.ws()
+            k = self.key()
+            self.ws()
+            if self.peek() != "=" or k in out:
+                self.fail()
+            self.i += 1
+            self.ws()
+            out[k] = self.value(depth + 1)
+            self.ws()
+            c = self.peek()
+            self.i += 1
+            if c == "}":
+                return out
+            if c != ",":
+                self.fail()
+
+
+def toml_document(text: str) -> Optional[dict]:
+    """The decoded TOML document, or None when it is not valid TOML 1.0 (or, without tomllib,
+    uses TOML this hook does not read)."""
+    try:
+        import tomllib  # type: ignore  # Python 3.11+
+    except ImportError:
+        tomllib = None
+    try:
+        return tomllib.loads(text) if tomllib is not None else TomlReader(text).document()
+    except (ValueError, RecursionError):  # TOMLDecodeError and TomlError are ValueErrors
+        return None
+
+
+def go_fold(key: str) -> str:
+    """Folds a key for comparison with an ASCII field name as Go's strings.EqualFold does:
+    ASCII case, plus U+017F (long s) and U+212A (Kelvin), which fold onto s and k."""
+    return "".join("s" if c == "\u017f" else "k" if c == "\u212a" else c.lower() if c < "\x80" else c
+                   for c in key)
+
+
+def go_struct(table: dict, fields: Tuple[str, ...]) -> Optional[dict]:
+    """{field: value} as BurntSushi/toml fills a struct: a key matches a field exactly or by
+    EqualFold. None when two keys fill one field (Go keeps whichever its map order reaches last)."""
+    out: dict = {}
+    for key, value in table.items():
+        f = go_fold(key)
+        if f in fields:
+            if f in out:
+                return None
+            out[f] = value
+    return out
+
+
+def poetry_lock_packages(text: str) -> Optional[List[Package]]:
+    """poetry.lock -> every package, as cdgate's parsePoetryLock reads it with dev included
+    (groups and categories do not matter then). None if it is not a poetry lockfile."""
+    doc = toml_document(text)
+    if doc is None or not isinstance(doc.get("metadata"), dict):
+        return None  # poetry always writes [metadata]; cdgate does not ask for it
+    top = go_struct(doc, ("package",))
+    entries = None if top is None else top.get("package", [])
+    if not isinstance(entries, list):
+        return None
+    out: List[Package] = []
+    for entry in entries:
+        f = go_struct(entry, ("name", "version", "category", "groups", "dependencies")) \
+            if isinstance(entry, dict) else None
+        if f is None or any(k in f and not isinstance(f[k], str) for k in ("name", "version", "category")):
+            return None  # Go: "incompatible types", the whole file fails
+        groups = f.get("groups", [])
+        if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+            return None
+        # A `dependencies` value that is not a table leaves Go's map empty, without an error.
+        name, version = clean(f.get("name", ""), 214), clean(f.get("version", ""), 100)
+        if name and version:
+            out.append(("PyPI", name, version))
+    return out
+
+
 def from_requirements(base: Optional[str], files: List[str], found: List[Package],
                       skipped: List[Unchecked]) -> None:
     for name in files:
@@ -796,12 +1113,58 @@ def from_pnpm_yarn_lock(prog: str, base: Optional[str], args: List[str], found: 
     found.extend(pkgs)
 
 
-def hoist_subcommand(rest: List[str]) -> List[str]:
+def poetry_option(arg: str) -> Tuple[Optional[str], bool]:
+    """(kind, takes the next token) for one poetry argument; kind is "location" (another
+    project directory), "part" (only some groups) or None."""
+    if arg.startswith("--"):
+        name, eq, _ = arg[2:].partition("=")
+        if not name or name in POETRY_LONG_OPTIONS:
+            return None, False
+        for kind, names in (("location", POETRY_LOCATION), ("part", POETRY_PART)):
+            if any(n.startswith(name) for n in names):  # an exact name or a prefix poetry accepts
+                return kind, kind == "location" and not eq
+        return None, False
+    if arg.startswith("-"):
+        for j, c in enumerate(arg[1:], 1):  # -C, -P and -E take a value: the rest, or the next token
+            if c in "CPE":
+                return ("location" if c != "E" else None), j == len(arg) - 1
+    return None, False
+
+
+def from_poetry_lock(base: Optional[str], args: List[str], found: List[Package],
+                     skipped: List[Unchecked]) -> None:
+    """`poetry install` / `poetry sync` install poetry.lock. Every package in it is checked,
+    optional groups and extras included (cdgate with dev dependencies)."""
+    kinds = {poetry_option(a)[0] for a in args}
+    if base is None:
+        skipped.append(("PyPI", "poetry.lock", "not read: the command changes directory first"))
+        return
+    if "location" in kinds:
+        skipped.append(("PyPI", "poetry.lock", "not read: another project directory is named"))
+        return
+    if "part" in kinds:
+        # cdgate's dev split needs pyproject.toml and the graph, and --without/--only follow groups.
+        skipped.append(("PyPI", "poetry.lock", "not read: this install leaves part of the lockfile out"))
+        return
+    text, why = read_local(base, "poetry.lock")
+    if text is None:
+        skipped.append(("PyPI", "poetry.lock", "no poetry.lock: versions are chosen at install time, not checked"
+                        if why == "file not found, not read" else why))
+        return
+    pkgs = poetry_lock_packages(text)
+    if pkgs is None:
+        skipped.append(("PyPI", "poetry.lock", "not a lockfile poetry writes, or TOML this hook does not read"))
+        return
+    found.extend(pkgs)
+
+
+def hoist_subcommand(rest: List[str], poetry: bool = False) -> List[str]:
     """`pnpm -C dir install x` -> `install -C dir x`: global flags move after the subcommand."""
     lead: List[str] = []
     i = 0
     while i < len(rest) and rest[i].startswith("-"):
-        take = 2 if rest[i] in LEADING_VALUE_FLAGS else 1
+        takes = poetry_option(rest[i])[1] if poetry else rest[i] in LEADING_VALUE_FLAGS
+        take = 2 if takes else 1
         lead.extend(rest[i:i + take])
         i += take
     return rest[i:i + 1] + lead + rest[i + 1:] if i < len(rest) else [""] + lead
@@ -832,8 +1195,8 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
             prog, rest = "pip", rest[2:]
         if prog == "uv" and rest[:1] == ["pip"]:
             prog, rest = "pip", rest[1:]
-        if prog in ("pnpm", "yarn"):
-            rest = hoist_subcommand(rest)
+        if prog in ("pnpm", "yarn", "poetry"):
+            rest = hoist_subcommand(rest, poetry=prog == "poetry")
         sub = rest[0] if rest else ""
         args = rest[1:]
         if prog == "npm" and (sub == "ci" or (sub in ("install", "i", "in") and not package_args(args))):
@@ -843,6 +1206,9 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
                 (prog == "yarn" and sub in ("", "install")):
             seen = True
             from_pnpm_yarn_lock(prog, base, args, found, skipped)
+        elif prog == "poetry" and sub in ("install", "sync"):
+            seen = True
+            from_poetry_lock(base, args, found, skipped)
         elif (prog, sub) in LOCKFILE_INSTALLS and not (prog == "bun" and package_args(args)):
             seen = True
             lockfile = LOCKFILE_INSTALLS[(prog, sub)]

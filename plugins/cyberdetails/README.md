@@ -34,13 +34,19 @@ Installs from a file are read on your machine with the same rules as cdgate:
 - `yarn` / `yarn install`: `yarn.lock` (v1 and Berry). Every registry package
   in the file is checked; `workspace:`, `patch:`, `file:` and git entries are
   not registry packages and are skipped.
+- `poetry install` / `poetry sync`: `poetry.lock` (lock format 1.1, 2.0 and
+  2.1). Every package in the file is checked, including development and
+  optional groups and extras.
 - Optional dependencies are always included. A lockfile is not read, and Claude
   is told so, when the command changes directory first, names another
-  directory or a filter (`-C`, `--filter`, `--cwd`), or installs only part of
-  the file (`pnpm install --dev`, `yarn install --production`).
-- `bun install`, `poetry install`, `uv sync`, `pipenv sync`,
-  `composer install`, `bundle install`: not read yet; Claude is told the
-  lockfile was not checked.
+  directory or a filter (`-C`, `--filter`, `--cwd`, `poetry --directory`,
+  `--project`), or installs only part of the file (`pnpm install --dev`,
+  `yarn install --production`, `poetry install --without`/`--only`).
+- On Python 3.9 and 3.10, which have no TOML reader, `poetry.lock` is read
+  with a small reader for the TOML poetry writes; a file using other TOML
+  (numbers, multi-line strings, dotted keys) is reported as not read.
+- `bun install`, `uv sync`, `pipenv sync`, `composer install`,
+  `bundle install`: not read yet; Claude is told the lockfile was not checked.
 
 Up to 1,000 packages per command are checked, in requests of 500. Only exact
 versions are checked (`lodash@4.17.20`, `requests==2.19.0`,
