@@ -6,23 +6,35 @@ as an MCP connector.
 
 ## What it does
 
-**Install guard** (a `PreToolUse` hook on Bash). Before Claude runs an install
-that names an exact version, the hook asks the CyberDetails API about that
-version:
+**Install guard** (a `PreToolUse` hook on Bash). Before Claude runs an install,
+the hook asks the CyberDetails API about every exact package version it is
+about to install, whether named on the command line or read from a file:
 
 | Result | What happens |
 |---|---|
 | Known-exploited vulnerability (CISA / VulnCheck KEV, active exploitation), a malicious package, or a compromised release that shipped malware | The command is blocked. Claude is told the advisory and the version to use instead (for a malicious package: remove it). |
 | High-urgency vulnerability | You are asked to confirm. |
 | Lower urgency, or no known vulnerability | The command runs. |
-| Not checked (no exact version, a requirements file, the API could not be reached) | The command runs, and Claude is told what was not checked. |
+| Not checked (no exact version, a lockfile the hook does not read, the API could not be reached) | The command runs, and Claude is told what was not checked. |
 
 Recognised installs: `npm`/`pnpm`/`bun install|add`, `yarn add`, `pip install`
 (also `python -m pip`, `uv pip`), `uv add`, `poetry add`, `pipx install`,
 `go get|install`, `cargo add|install`, `gem install`, `composer require`, and
 packages run without installing: `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`,
 `bunx`, `bun x`, `uvx`, `uv tool run|install`, `pipx run`.
-Only exact versions are checked (`lodash@4.17.20`, `requests==2.19.0`,
+Installs from a file are read on your machine with the same rules as cdgate:
+
+- `pip install -r requirements.txt`: every pinned line (`name==1.2.3`). Lines
+  without an exact version and nested `-r` files are reported as not checked.
+- `npm install` / `npm ci` without a package name: `npm-shrinkwrap.json` or
+  `package-lock.json` (v1-v3), development dependencies included unless
+  `--omit=dev` or `--production` is given.
+- `pnpm install`, `yarn`, `bun install`, `poetry install`, `uv sync`,
+  `pipenv sync`, `composer install`, `bundle install`: not read yet; Claude is
+  told the lockfile was not checked.
+
+Up to 1,000 packages per command are checked, in requests of 500. Only exact
+versions are checked (`lodash@4.17.20`, `requests==2.19.0`,
 `mod@v1.2.3`, `serde@=1.0.100`). A range or a tag (`^4.17.0`, `latest`) cannot be
 looked up before the package manager resolves it; check the lockfile afterwards
 with [cdgate](https://github.com/cyberdetails/cdgate).
@@ -34,7 +46,9 @@ and dependency lists, read advisory details. Read-only public data.
 
 For each checked package: ecosystem, name and version, sent to
 `https://cyberdetails.org/api/v1/sca/query`. Never the command, a path, file
-contents or environment variables. The hook writes nothing to disk.
+contents or environment variables. A requirements file or lockfile is read
+locally and only those three fields of each package are sent. The hook writes
+nothing to disk.
 Privacy policy: https://cyberdetails.org/privacy
 
 ## Failure behaviour

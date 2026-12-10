@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -78,7 +79,7 @@ class ParseTests(unittest.TestCase):
 
     def test_paths_urls_and_flag_values_are_not_packages(self):
         for command in ("npm install ./local-pkg", "npm i https://example.com/x.tgz", "npm i git+ssh://h/r.git",
-                        "npm install --prefix ./dir", "npm i github:user/repo", "pip install .",
+                        "npm i github:user/repo", "pip install .",
                         "pip install -e ./src", "pip install ./dist/x-1.0-py3-none-any.whl",
                         "pip install --index-url https://pypi.example/simple"):
             with self.subTest(command=command):
@@ -86,10 +87,10 @@ class ParseTests(unittest.TestCase):
                 self.assertTrue(seen)
                 self.assertEqual((found, skipped), ([], []))
 
-    def test_requirements_file_is_reported_not_read(self):
-        found, skipped, _ = targets("pip install -r requirements.txt")
+    def test_missing_requirements_file_is_reported(self):
+        found, skipped, _ = targets("pip install -r no-such-requirements.txt")
         self.assertEqual(found, [])
-        self.assertEqual(skipped, [("PyPI", "requirements.txt")])
+        self.assertEqual(skipped, [("PyPI", "no-such-requirements.txt")])
 
     def test_compound_commands_prefixes_and_redirects(self):
         found, _, _ = targets("cd app && sudo -u ci env CI=1 npm install a@1.0.0 2>/dev/null; "
@@ -113,6 +114,179 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(skipped, [("", "the command")])
 
 
+LOCK_V3 = {
+    "name": "app", "lockfileVersion": 3, "packages": {
+        "": {"name": "app", "dependencies": {"lodash": "4.17.20"}},
+        "node_modules/lodash": {"version": "4.17.20"},
+        "node_modules/@scope/pkg": {"version": "1.0.0"},
+        "node_modules/a/node_modules/b": {"version": "2.0.0"},
+        "node_modules/jest": {"version": "29.0.0", "dev": True},
+        "node_modules/fsevents": {"version": "2.3.3", "devOptional": True},
+        "node_modules/local": {"resolved": "packages/local", "link": True},
+        "packages/local": {"version": "0.0.1"},
+    }}
+LOCK_V3_PROD = [("npm", "@scope/pkg", "1.0.0"), ("npm", "b", "2.0.0"), ("npm", "lodash", "4.17.20")]
+LOCK_V3_ALL = [("npm", "@scope/pkg", "1.0.0"), ("npm", "b", "2.0.0"), ("npm", "fsevents", "2.3.3"),
+               ("npm", "jest", "29.0.0"), ("npm", "lodash", "4.17.20")]
+
+
+class LockfileTests(unittest.TestCase):
+    """Installs from a file: read locally with cdgate's rules (internal/parse)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.cwd = self.dir.name
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, name, text):
+        path = os.path.join(self.cwd, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def targets(self, command):
+        found, skipped, seen = g.install_targets(command, self.cwd)
+        return found, [(e, n, r) for e, n, r in skipped], seen
+
+    def test_requirements_rules_match_cdgate(self):
+        found, unpinned, nested = g.requirements_packages(
+            "# comment\nDjango==3.2.0\nrequests[socks] == 2.25.0  # pinned\nurllib3===1.26.4\n"
+            "anyio==4.16.0 \\\n    --hash=sha256:abc\n-e git+https://h/r.git#egg=x\n-c constraints.txt\n"
+            "-r base.txt\n--requirement=other.txt\nflask>=2\nnumpy\npywin32==306 ; sys_platform == 'win32'\n")
+        self.assertEqual(found, [("PyPI", "Django", "3.2.0"), ("PyPI", "requests", "2.25.0"),
+                                 ("PyPI", "urllib3", "1.26.4"), ("PyPI", "anyio", "4.16.0"),
+                                 ("PyPI", "pywin32", "306")])
+        self.assertEqual((unpinned, nested), (2, ["base.txt", "other.txt"]))
+
+    def test_pip_install_r_reads_the_file_from_cwd(self):
+        self.write("req/requirements.txt", "\ufeffdjango==3.2.0\nflask\n-r dev.txt\n")
+        found, skipped, seen = self.targets("pip install -r req/requirements.txt")
+        self.assertTrue(seen)
+        self.assertEqual(found, [("PyPI", "django", "3.2.0")])
+        self.assertIn(("PyPI", "req/requirements.txt", "1 line(s) without an exact version"), skipped)
+        self.assertIn(("PyPI", "dev.txt", "requirements file included by req/requirements.txt, not read"), skipped)
+        absolute = os.path.join(self.cwd, "req", "requirements.txt")
+        self.assertEqual(g.install_targets(f"python -m pip install -r {absolute}", "/")[0], found)
+
+    def test_requirements_after_cd_is_not_guessed(self):
+        self.write("requirements.txt", "django==3.2.0\n")
+        found, skipped, _ = self.targets("cd app && pip install -r requirements.txt")
+        self.assertEqual(found, [])
+        self.assertEqual(skipped, [("PyPI", "requirements.txt", "not read: the command changes directory first")])
+
+    def test_unreadable_requirements_and_constraints_are_reported(self):
+        os.mkdir(os.path.join(self.cwd, "adir"))
+        _, skipped, _ = self.targets("pip install -r adir -c c.txt")
+        self.assertIn(("PyPI", "adir", "not a regular file, not read"), skipped)
+        self.assertIn(("PyPI", "c.txt", "constraints file not read"), skipped)
+
+    def test_npm_install_reads_the_lockfile_with_dev_dependencies(self):
+        self.write("package-lock.json", json.dumps(LOCK_V3))
+        for command in ("npm install", "npm i", "npm ci", "npm ci --ignore-scripts"):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((sorted(found), skipped), (LOCK_V3_ALL, []))
+
+    def test_omitting_dev_dependencies_skips_them(self):
+        self.write("package-lock.json", json.dumps(LOCK_V3))
+        for command in ("npm ci --omit=dev", "npm install --omit dev", "npm install --production"):
+            with self.subTest(command=command):
+                self.assertEqual(sorted(self.targets(command)[0]), LOCK_V3_PROD)
+
+    def test_shrinkwrap_wins_and_v1_is_read(self):
+        self.write("package-lock.json", json.dumps(LOCK_V3))
+        self.write("npm-shrinkwrap.json", json.dumps({"lockfileVersion": 1, "dependencies": {
+            "a": {"version": "1.0.0", "dependencies": {"b": {"version": "2.0.0"}}},
+            "c": {"version": "file:../c"}, "d": {"version": "3.0.0", "dev": True}}}))
+        self.assertEqual(self.targets("npm ci")[0], [("npm", "a", "1.0.0"), ("npm", "b", "2.0.0"),
+                                                     ("npm", "d", "3.0.0")])
+
+    def test_npm_install_with_a_package_does_not_read_the_lockfile(self):
+        self.write("package-lock.json", json.dumps(LOCK_V3))
+        self.assertEqual(self.targets("npm install axios@0.21.0")[0], [("npm", "axios", "0.21.0")])
+
+    def test_npm_lockfile_problems_are_reported(self):
+        cases = {"npm install": ("npm", "package-lock.json",
+                                 "no lockfile: versions are chosen at install time, not checked"),
+                 "npm ci --prefix sub": ("npm", "package-lock.json",
+                                         "not read: another directory or a workspace is named"),
+                 "cd sub && npm ci": ("npm", "package-lock.json", "not read: the command changes directory first")}
+        for command, want in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(self.targets(command)[1], [want])
+        self.write("package-lock.json", "{not json")
+        self.assertEqual(self.targets("npm ci")[1],
+                         [("npm", "package-lock.json", "not a lockfile npm writes, not read")])
+
+    def test_other_lockfile_installs_are_reported_not_silent(self):
+        for command, lockfile in (("pnpm install", "pnpm-lock.yaml"), ("yarn", "yarn.lock"),
+                                  ("yarn install --frozen-lockfile", "yarn.lock"), ("bun install", "bun.lock"),
+                                  ("poetry install", "poetry.lock"), ("uv sync", "uv.lock"),
+                                  ("pipenv sync", "Pipfile.lock"), ("composer install", "composer.lock"),
+                                  ("bundle install", "Gemfile.lock")):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual(found, [])
+                self.assertEqual(skipped, [("", lockfile, "installs from this lockfile, which this hook does not read")])
+        self.assertEqual(self.targets("pnpm add zod@3.22.4")[0], [("npm", "zod", "3.22.4")])
+
+
+class BatchTests(unittest.TestCase):
+    def test_large_lockfile_is_sent_in_batches_and_capped(self):
+        pkgs = [("npm", f"p{i}", "1.0.0") for i in range(1200)]
+        calls = []
+
+        def fake(base, chunk, timeout):
+            calls.append(len(chunk))
+            return {"packages": [row(n, v, findings=[finding("CVE-2021-1", "known_exploited", True)])
+                                 for _, n, v in chunk]}
+        with mock.patch.object(g, "install_targets", return_value=(pkgs, [], True)), \
+                mock.patch.object(g, "query", side_effect=fake), mock.patch.dict(os.environ, {"CD_API_URL": ""}):
+            out = g.decide("npm ci")
+        self.assertEqual(calls, [500, 500])
+        h = out["hookSpecificOutput"]
+        self.assertEqual(h["permissionDecision"], "deny")
+        self.assertIn("and 990 more package(s)", h["permissionDecisionReason"])
+        self.assertEqual(h["permissionDecisionReason"].count("known exploited"), 10)
+        self.assertIn("200 package(s) over the per-command limit of 1000, not checked", h["additionalContext"])
+
+    def test_the_time_limit_stops_further_batches(self):
+        pkgs = [("npm", f"p{i}", "1.0.0") for i in range(600)]
+        calls = []
+        clock = iter([0.0, 9.0, 11.5])  # start, before batch 1 (3 s left), before batch 2 (12 s deadline)
+
+        def fake(base, chunk, timeout):
+            calls.append((len(chunk), timeout))
+            return {"packages": [row(n, v, status="no_known_vulnerabilities") for _, n, v in chunk]}
+        with mock.patch.object(g, "install_targets", return_value=(pkgs, [], True)), \
+                mock.patch.object(g.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(g, "query", side_effect=fake), mock.patch.dict(os.environ, {"CD_API_URL": ""}):
+            out = g.decide("npm ci")
+        self.assertEqual(calls, [(500, 3.0)])  # a request never outlives the deadline
+        self.assertIn("p500@1.0.0 (npm): not checked, the time limit for the check ran out",
+                      out["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_failed_batch_is_reported_and_the_rest_still_decides(self):
+        pkgs = [("npm", f"p{i}", "1.0.0") for i in range(600)]
+
+        def fake(base, chunk, timeout):
+            if chunk[0][1] == "p0":
+                raise g.CheckError("the CyberDetails API answered HTTP 503")
+            return {"packages": [row(n, v, status="no_known_vulnerabilities") for _, n, v in chunk]}
+        with mock.patch.object(g, "install_targets", return_value=(pkgs, [], True)), \
+                mock.patch.object(g, "query", side_effect=fake), mock.patch.dict(os.environ, {"CD_API_URL": ""}):
+            out = g.decide("npm ci")
+        h = out["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", h)
+        self.assertIn("p0@1.0.0 (npm): not checked, the CyberDetails API answered HTTP 503", h["additionalContext"])
+        self.assertIn("and 490 more package(s)", h["additionalContext"])
+
+
 def row(name, version, **kw):
     return {"ecosystem": "npm", "name": name, "version": version, "status": "vulnerable",
             "findings": [], "findings_total": 0, "upgrade_to": None, "remove": False, "unfixed": 0, **kw}
@@ -125,7 +299,7 @@ def finding(cve, urgency, blocked):
 
 class DecisionTests(unittest.TestCase):
     def decide(self, command, packages=None, error=None):
-        def fake(base, pkgs):
+        def fake(base, pkgs, *timeout):
             if error:
                 raise g.CheckError(error)
             return {"packages": packages}
@@ -287,6 +461,19 @@ class EndToEndTests(unittest.TestCase):
                                 "block_at": "known_exploited", "block_unknown": False})
         self.assertNotIn("secret-project", json.dumps(body) + json.dumps(hdrs))
         self.assertNotIn("test-key-not-a-secret", p.stdout + p.stderr)
+
+    def test_lockfile_install_sends_only_package_identity(self):
+        with tempfile.TemporaryDirectory(prefix="secret-project-") as d:
+            with open(os.path.join(d, "package-lock.json"), "w") as f:
+                json.dump(LOCK_V3, f)
+            p = self.run_hook({"tool_name": "Bash", "cwd": d, "tool_input": {"command": "npm ci --omit=dev"}})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        _, _, body = self.requests[0]
+        self.assertEqual(sorted((x["ecosystem"], x["name"], x["version"]) for x in body["packages"]), LOCK_V3_PROD)
+        self.assertEqual(set(body), {"packages", "block_at", "block_unknown"})
+        self.assertTrue(all(set(x) == {"ecosystem", "name", "version"} for x in body["packages"]))
+        self.assertNotIn("secret-project", json.dumps(body))
 
     def test_non_install_and_other_tools_make_no_request(self):
         for event in ({"tool_name": "Bash", "tool_input": {"command": "ls"}},

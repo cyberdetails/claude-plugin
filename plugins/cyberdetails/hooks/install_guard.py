@@ -4,16 +4,18 @@
 Before Claude runs a package install that names an exact version
 (`npm install lodash@4.17.20`, `pip install requests==2.19.0`,
 `go get example.com/mod@v1.2.3`, ...), the hook asks the public CyberDetails
-API whether that version has a known vulnerability. Only ecosystem, package
-name and version leave the machine: never the command, a path, file contents
-or the environment.
+API whether that version has a known vulnerability. Installs from a file are
+read locally: `pip install -r <file>` (pinned lines) and `npm install` /
+`npm ci` without package arguments (package-lock.json or npm-shrinkwrap.json).
+Only ecosystem, package name and version leave the machine: never the command,
+a path, file contents or the environment.
 
 - Known-exploited vulnerability or known malicious package: the call is
   denied and Claude is told why and which version to use instead.
 - High-urgency vulnerability: the user is asked to confirm.
 - Anything else runs. Packages that were not checked (no exact version, a
-  requirements file, an API that could not be reached) are listed for Claude,
-  so a missing check never reads as a clean one.
+  lockfile this hook does not read, an API that could not be reached) are
+  listed for Claude, so a missing check never reads as a clean one.
 
 The hook fails open: a crash or a timeout lets the command run, as Claude Code
 does for any hook that exits with a code other than 0 or 2. Standard library
@@ -26,22 +28,28 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_API = "https://cyberdetails.org"
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
-MAX_PACKAGES = 50
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+DEADLINE_SECONDS = 12            # hooks.json gives the hook 15 s; all requests together stay under it
+BATCH = 500                      # the API's per-request maximum
+MAX_PACKAGES = 1000              # per command, so two requests at most
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 # Cheap pre-check: commands that cannot be an install never reach the parser.
-INSTALL_HINT = re.compile(r"\b(npm|npx|pnpm|yarn|bun|bunx|pip[0-9.]*|uv|uvx|poetry|pipx|go|cargo|gem|composer)\b")
+INSTALL_HINT = re.compile(
+    r"\b(npm|npx|pnpm|yarn|bun|bunx|pip[0-9.]*|pipenv|uv|uvx|poetry|pipx|go|cargo|gem|bundle|composer)\b")
 
 SEPARATORS = {"&&", "||", ";", ";;", "|", "|&", "&", "(", ")", "{", "}"}
 REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|"}
@@ -66,6 +74,21 @@ GEM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 GEM_EXACT = re.compile(r"^\d+(?:\.[0-9A-Za-z]+)+$")
 COMPOSER_NAME = re.compile(r"^[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*$")
 COMPOSER_EXACT = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)$")
+
+# Lockfile readers: the same rules as cdgate's (internal/parse: parseRequirements, parseNpmLock).
+REQ_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*===?\s*([^\s;#]+)")
+REQ_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+CHDIR = {"cd", "pushd", "popd"}
+# Installs from a lockfile this hook does not read: reported, never silent.
+LOCKFILE_INSTALLS = {
+    ("pnpm", "install"): "pnpm-lock.yaml", ("pnpm", "i"): "pnpm-lock.yaml",
+    ("yarn", ""): "yarn.lock", ("yarn", "install"): "yarn.lock",
+    ("bun", "install"): "bun.lock", ("bun", "i"): "bun.lock",
+    ("poetry", "install"): "poetry.lock", ("poetry", "sync"): "poetry.lock",
+    ("uv", "sync"): "uv.lock", ("pipenv", "install"): "Pipfile.lock", ("pipenv", "sync"): "Pipfile.lock",
+    ("composer", "install"): "composer.lock", ("bundle", "install"): "Gemfile.lock",
+    ("bundle", ""): "Gemfile.lock",
+}
 
 # Server text that is echoed back to Claude or the user.
 CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
@@ -188,10 +211,15 @@ def npm_specs(args: List[str], found: List[Package], skipped: List[Unchecked]) -
             skipped.append(("npm", name, "no exact version"))
 
 
-def pypi_specs(args: List[str], found: List[Package], skipped: List[Unchecked]) -> None:
+def pypi_specs(args: List[str], found: List[Package], skipped: List[Unchecked],
+               req_files: Optional[List[str]] = None) -> None:
     for spec, flag in positional(args, PIP_VALUE_FLAGS):
+        if flag in ("-r", "--requirement") and req_files is not None:
+            req_files.append(spec)
+            continue
         if flag in ("-r", "--requirement", "-c", "--constraint"):
-            skipped.append(("PyPI", spec, "requirements file not read"))
+            skipped.append(("PyPI", spec, "requirements file not read" if flag in ("-r", "--requirement")
+                            else "constraints file not read"))
             continue
         if flag is not None or NOT_A_REGISTRY_SPEC.search(spec) or "/" in spec:
             continue
@@ -326,10 +354,172 @@ def uvx_to_pip(spec: str) -> str:
     return spec
 
 
-def install_targets(command: str) -> Tuple[List[Package], List[Unchecked], bool]:
-    """(packages to query, packages not checked, whether an install was seen)."""
+# ---------------------------------------------------------------- lockfiles
+
+def clean(value: object, limit: int) -> Optional[str]:
+    """cdgate's clean(): trimmed, non-empty, within the limit, no control characters."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > limit or any(unicodedata.category(c) == "Cc" for c in value):
+        return None
+    return value
+
+
+def read_local(base: str, name: str) -> Tuple[Optional[str], str]:
+    """(text, "") or (None, reason). Read here only; never sent anywhere."""
+    path = name if os.path.isabs(name) else os.path.join(base, name)
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None, "not a regular file, not read"
+            if st.st_size > MAX_FILE_BYTES:
+                return None, f"larger than {MAX_FILE_BYTES >> 20} MiB, not read"
+            data = f.read(MAX_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return None, "file not found, not read"
+    except IsADirectoryError:
+        return None, "not a regular file, not read"
+    except OSError:
+        return None, "could not be read"
+    try:
+        return data.decode("utf-8-sig"), ""
+    except UnicodeDecodeError:
+        return None, "not UTF-8, not read"
+
+
+def requirements_packages(text: str) -> Tuple[List[Package], int, List[str]]:
+    """(pinned packages, lines without an exact version, nested -r files)."""
+    out: List[Package] = []
+    unpinned = 0
+    nested: List[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        i = line.find(" #")
+        if i >= 0:
+            line = line[:i].strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            m = re.match(r"^(-r|--requirement)(?:\s+|=)(\S+)", line)
+            if m:
+                nested.append(m.group(2))
+            continue  # -c, -e, -i, --hash continuation lines
+        m = REQ_LINE.match(line)
+        if m is None:
+            if REQ_NAME.match(line):
+                unpinned += 1
+            continue
+        name, version = clean(m.group(1), 214), clean(m.group(3), 100)
+        if name and version:
+            out.append(("PyPI", name, version))
+    return out, unpinned, nested
+
+
+def npm_lock_packages(text: str, include_dev: bool) -> Optional[List[Package]]:
+    """package-lock.json / npm-shrinkwrap.json v1-v3 -> packages; None if it is not a lockfile."""
+    try:
+        lock = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(lock, dict):
+        return None
+    out: List[Package] = []
+    entries = lock.get("packages")
+    if isinstance(entries, dict) and entries:  # v2, v3
+        for key in sorted(entries):
+            e = entries[key]
+            i = key.rfind("node_modules/")
+            if key == "" or i < 0 or not isinstance(e, dict) or e.get("link") is True:
+                continue  # the project itself, or a workspace link
+            if (e.get("dev") is True or e.get("devOptional") is True) and not include_dev:
+                continue
+            name, version = clean(key[i + len("node_modules/"):], 214), clean(e.get("version"), 100)
+            if name and version:
+                out.append(("npm", name, version))
+        return out
+
+    def walk(deps: object, depth: int) -> None:  # v1: nested "dependencies"
+        if not isinstance(deps, dict) or depth > 64:
+            return
+        for name in sorted(deps):
+            e = deps[name]
+            if not isinstance(e, dict) or ((e.get("dev") is True or e.get("devOptional") is True)
+                                           and not include_dev):
+                continue
+            version = e.get("version")
+            if isinstance(version, str) and not version.startswith(("file:", "link:")):
+                n, v = clean(name, 214), clean(version, 100)
+                if n and v:
+                    out.append(("npm", n, v))
+            walk(e.get("dependencies"), depth + 1)
+
+    if not isinstance(lock.get("dependencies"), dict):
+        return None
+    walk(lock["dependencies"], 0)
+    return out
+
+
+def from_requirements(base: Optional[str], files: List[str], found: List[Package],
+                      skipped: List[Unchecked]) -> None:
+    for name in files:
+        if base is None and not os.path.isabs(name):
+            skipped.append(("PyPI", name, "not read: the command changes directory first"))
+            continue
+        text, why = read_local(base or "/", name)
+        if text is None:
+            skipped.append(("PyPI", name, why))
+            continue
+        pkgs, unpinned, nested = requirements_packages(text)
+        found.extend(pkgs)
+        if unpinned:
+            skipped.append(("PyPI", name, f"{unpinned} line(s) without an exact version"))
+        for n in nested:
+            skipped.append(("PyPI", n, f"requirements file included by {name}, not read"))
+
+
+def package_args(args: List[str]) -> bool:
+    """Whether an npm-style install names packages (flag values are not packages)."""
+    return any(flag is None for _, flag in positional(args, NPM_VALUE_FLAGS))
+
+
+NPM_LOCATION_FLAGS = {"--prefix", "-C", "--dir", "-w", "--workspace", "--workspaces", "-ws"}
+
+
+def from_npm_lock(base: Optional[str], args: List[str], found: List[Package],
+                  skipped: List[Unchecked]) -> None:
+    """`npm install` / `npm ci` with no package argument installs the lockfile."""
+    if base is None:
+        skipped.append(("npm", "package-lock.json", "not read: the command changes directory first"))
+        return
+    if any(a.split("=", 1)[0] in NPM_LOCATION_FLAGS for a in args):
+        skipped.append(("npm", "package-lock.json", "not read: another directory or a workspace is named"))
+        return
+    omit_dev = any(a in ("--production", "--omit=dev", "--only=prod", "--only=production")
+                   for a in args) or any(a == "--omit" and n == "dev" for a, n in zip(args, args[1:]))
+    for name in ("npm-shrinkwrap.json", "package-lock.json"):  # npm prefers the shrinkwrap
+        text, why = read_local(base, name)
+        if text is None and why == "file not found, not read":
+            continue
+        if text is None:
+            skipped.append(("npm", name, why))
+            return
+        pkgs = npm_lock_packages(text, include_dev=not omit_dev)
+        if pkgs is None:
+            skipped.append(("npm", name, "not a lockfile npm writes, not read"))
+            return
+        found.extend(pkgs)
+        return
+    skipped.append(("npm", "package-lock.json", "no lockfile: versions are chosen at install time, not checked"))
+
+
+def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Package], List[Unchecked], bool]:
+    """(packages to query, packages not checked, whether an install was seen).
+    `cwd` is the directory relative file names are read from (Claude Code's `cwd`)."""
     found: List[Package] = []
     skipped: List[Unchecked] = []
+    base: Optional[str] = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd()
     if not INSTALL_HINT.search(command):
         return found, skipped, False
     commands = simple_commands(command)
@@ -342,13 +532,23 @@ def install_targets(command: str) -> Tuple[List[Package], List[Unchecked], bool]
             continue
         prog = os.path.basename(tokens[0])
         rest = tokens[1:]
+        if prog in CHDIR:
+            base = None  # later relative file names point somewhere this hook cannot be sure of
+            continue
         if re.fullmatch(r"python[0-9.]*", prog) and rest[:2] == ["-m", "pip"]:
             prog, rest = "pip", rest[2:]
         if prog == "uv" and rest[:1] == ["pip"]:
             prog, rest = "pip", rest[1:]
         sub = rest[0] if rest else ""
         args = rest[1:]
-        if prog in ("npm", "pnpm", "bun") and sub in ("install", "i", "add", "in", "a"):
+        if prog == "npm" and (sub == "ci" or (sub in ("install", "i", "in") and not package_args(args))):
+            seen = True
+            from_npm_lock(base, args, found, skipped)
+        elif (prog, sub) in LOCKFILE_INSTALLS and not (prog in ("pnpm", "bun") and package_args(args)):
+            seen = True
+            lockfile = LOCKFILE_INSTALLS[(prog, sub)]
+            skipped.append(("", lockfile, "installs from this lockfile, which this hook does not read"))
+        elif prog in ("npm", "pnpm", "bun") and sub in ("install", "i", "add", "in", "a"):
             seen = True
             npm_specs(args, found, skipped)
         elif prog == "yarn" and (sub == "add" or (sub == "global" and args[:1] == ["add"])):
@@ -356,7 +556,9 @@ def install_targets(command: str) -> Tuple[List[Package], List[Unchecked], bool]
             npm_specs(args[1:] if sub == "global" else args, found, skipped)
         elif re.fullmatch(r"pip[0-9.]*", prog) and sub == "install":
             seen = True
-            pypi_specs(args, found, skipped)
+            req_files: List[str] = []
+            pypi_specs(args, found, skipped, req_files)
+            from_requirements(base, req_files, found, skipped)
         elif (prog in ("uv", "poetry") and sub == "add") or (prog == "pipx" and sub == "install"):
             seen = True
             pypi_specs(args, found, skipped)
@@ -424,12 +626,12 @@ def headers() -> Dict[str, str]:
     return h
 
 
-def query(base: str, packages: List[Package]) -> dict:
+def query(base: str, packages: List[Package], timeout: float = TIMEOUT_SECONDS) -> dict:
     body = json.dumps({"packages": [{"ecosystem": e, "name": n, "version": v} for e, n, v in packages],
                        "block_at": "known_exploited", "block_unknown": False}).encode("utf-8")
     req = urllib.request.Request(base + QUERY_PATH, data=body, method="POST", headers=headers())
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise CheckError(f"the CyberDetails API answered HTTP {exc.code}") from None
@@ -501,51 +703,73 @@ def summarise(base: str, pkg: Package, row: dict, cause: str) -> str:
     return text
 
 
-def decide(command: str) -> Optional[dict]:
+MAX_LISTED = 10  # findings named in one reason; the rest are counted
+
+
+def listed(lines: List[str]) -> List[str]:
+    return lines[:MAX_LISTED] + ([f"and {len(lines) - MAX_LISTED} more package(s)"] if len(lines) > MAX_LISTED else [])
+
+
+def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
     """Hook output for one Bash command, or None to stay silent."""
-    packages, skipped, seen = install_targets(command)
+    packages, skipped, seen = install_targets(command, cwd)
     if not seen:
         return None
     notes = [f"{n} ({e}): {r}" if e else f"{n}: {r}" for e, n, r in skipped]
     over = packages[MAX_PACKAGES:]
     packages = packages[:MAX_PACKAGES]
-    notes += [f"{label(p)}: over the per-command limit of {MAX_PACKAGES}" for p in over]
+    if over:
+        notes.append(f"{len(over)} package(s) over the per-command limit of {MAX_PACKAGES}, not checked")
     blocked: List[str] = []
     high: List[str] = []
     if packages:
-        try:
-            base = api_base()
-            data = query(base, packages)
-        except CheckError as exc:
-            notes += [f"{label(p)}: not checked, {exc}" for p in packages]
-        else:
-            rows = {}
+        rows: Dict[Tuple[object, object], dict] = {}
+        failed: List[Package] = []
+        started = time.monotonic()
+        base = DEFAULT_API
+        for i in range(0, len(packages), BATCH):
+            chunk = packages[i:i + BATCH]
+            left = DEADLINE_SECONDS - (time.monotonic() - started)
+            try:
+                if left < 1:
+                    raise CheckError("the time limit for the check ran out")
+                base = api_base()
+                data = query(base, chunk, min(TIMEOUT_SECONDS, left))
+            except CheckError as exc:
+                failed += chunk
+                reason = str(exc)
+                continue
             for r in data["packages"]:
                 if isinstance(r, dict):
                     rows[(r.get("name"), r.get("version"))] = r
-            for pkg in packages:
-                row = rows.get((pkg[1], pkg[2]))
-                if row is None:
-                    notes.append(f"{label(pkg)}: missing from the API answer, not checked")
-                    continue
-                findings = [f for f in row.get("findings") or [] if isinstance(f, dict)]
-                if row.get("remove") is True or any(f.get("blocked") is True for f in findings):
-                    blocked.append(summarise(base, pkg, row, "blocked"))
-                elif any(f.get("urgency") == "high" for f in findings):
-                    high.append(summarise(base, pkg, row, "high"))
-                elif row.get("status") in ("unverified", "not_checked"):
-                    notes.append(f"{label(pkg)}: the version could not be compared, not verified")
+        unchecked = [f"{label(p)}: not checked, {reason}" for p in failed]
+        failed_set = set(failed)
+        for pkg in packages:
+            if pkg in failed_set:
+                continue
+            row = rows.get((pkg[1], pkg[2]))
+            if row is None:
+                unchecked.append(f"{label(pkg)}: missing from the API answer, not checked")
+                continue
+            findings = [f for f in row.get("findings") or [] if isinstance(f, dict)]
+            if row.get("remove") is True or any(f.get("blocked") is True for f in findings):
+                blocked.append(summarise(base, pkg, row, "blocked"))
+            elif any(f.get("urgency") == "high" for f in findings):
+                high.append(summarise(base, pkg, row, "high"))
+            elif row.get("status") in ("unverified", "not_checked"):
+                unchecked.append(f"{label(pkg)}: the version could not be compared, not verified")
+        notes += listed(unchecked)
     context = None
     if notes:
         context = ("CyberDetails install guard did not check everything: " + "; ".join(notes)
                    + ". An unchecked package is not a clean result; `cdgate scan` on the lockfile "
                      "checks the full dependency tree.")
     if blocked:
-        reason = ("CyberDetails blocked this install. " + " | ".join(blocked)
-                  + (" | Also high risk: " + " | ".join(high) if high else ""))
+        reason = ("CyberDetails blocked this install. " + " | ".join(listed(blocked))
+                  + (" | Also high risk: " + " | ".join(listed(high)) if high else ""))
         decision = {"permissionDecision": "deny", "permissionDecisionReason": reason}
     elif high:
-        reason = "CyberDetails: high-risk vulnerabilities. " + " | ".join(high) + ". Install anyway?"
+        reason = "CyberDetails: high-risk vulnerabilities. " + " | ".join(listed(high)) + ". Install anyway?"
         decision = {"permissionDecision": "ask", "permissionDecisionReason": reason}
     elif context:
         decision = {}
@@ -567,7 +791,8 @@ def main() -> int:
     command = (event.get("tool_input") or {}).get("command")
     if not isinstance(command, str):
         return 0
-    result = decide(command)
+    cwd = event.get("cwd")
+    result = decide(command, cwd if isinstance(cwd, str) else None)
     if result is not None:
         json.dump(result, sys.stdout)
     return 0
