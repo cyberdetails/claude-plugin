@@ -54,8 +54,18 @@ Installs from a file are read on your machine with the same rules as cdgate:
   `uv.lock` are read with a small reader for the TOML they write; a file using
   other TOML (floats, dates, multi-line strings, dotted keys) is reported as
   not read.
-- `bun install`, `pipenv sync`, `composer install`,
-  `bundle install`: not read yet; Claude is told the lockfile was not checked.
+- `pipenv sync` / `pipenv install` without a package: `Pipfile.lock`, develop
+  packages with `--dev`. `composer install`: `composer.lock`, `require-dev`
+  unless `--no-dev` (or `COMPOSER_NO_DEV=1`). `bundle` / `bundle install`:
+  `Gemfile.lock`, every gem (the file does not mark groups). Packages from a
+  path, git or URL source are not sent; Claude is told how many there are.
+  `pipenv install` without `--deploy` / `--ignore-pipfile` and `bundle install`
+  without `--frozen` / `--deployment` may update the lockfile first, and Claude
+  is told so. Another project (`PIPENV_PIPFILE`, `composer -d`, `COMPOSER`,
+  `--gemfile`, `BUNDLE_GEMFILE`), `--skip-lock`, `--categories`, `--without` and
+  a directory without the manifest (these tools look in parent directories)
+  are reported as not read.
+- `bun install`: not read yet; Claude is told the lockfile was not checked.
 
 Up to 1,000 packages per command are checked, in requests of 500. Only exact
 versions are checked (`lodash@4.17.20`, `requests==2.19.0`,

@@ -384,6 +384,58 @@ source = { registry = "https://pypi.org/simple" }
 '''
 UV_ALL = [("PyPI", "flask", "3.0.0"), ("PyPI", "attrs", "23.2.0"), ("PyPI", "pytest", "8.0.0"), ("PyPI", "pluggy", "1.4.0"),
           ("PyPI", "uvicorn", "0.29.0"), ("PyPI", "uvicorn", "0.30.0"), ("PyPI", "werkzeug", "3.0.1")]
+# Shaped like the files pipenv 2024.4.1, composer 2 and bundler (Ruby 3.3) wrote for the parity check.
+PIPFILE_LOCK = json.dumps({"_meta": {"hash": {"sha256": "fb86"}, "pipfile-spec": 6},
+                           "default": {"requests": {"hashes": [], "index": "pypi", "version": "==2.19.0"},
+                                       "locallib": {"editable": True, "path": "./locallib"},
+                                       "six": {"git": "https://github.com/benjaminp/six.git", "ref": "65486e43"},
+                                       "idna": {"version": "==2.7"}},
+                           "develop": {"pytest": {"version": "==7.4.4"}}})
+PIPFILE_PROD = [("PyPI", "idna", "2.7"), ("PyPI", "requests", "2.19.0")]
+COMPOSER_LOCK = json.dumps({"_readme": [], "content-hash": "b1",
+                            "packages": [{"name": "acme/lib", "version": "1.2.0",
+                                          "dist": {"type": "path", "url": "lib/acme-lib"}},
+                                         {"name": "monolog/monolog", "version": "3.5.0",
+                                          "dist": {"type": "zip", "url": "https://api.github.com/x"}}],
+                            "packages-dev": [{"name": "phpunit/phpunit", "version": "10.5.0"}]})
+GEMFILE_LOCK = """GIT
+  remote: https://github.com/rack/rack-test.git
+  revision: 81a2ea15e107785d3692b81d7fa2bef969acc88f
+  tag: v2.1.0
+  specs:
+    rack-test (2.1.0)
+      rack (>= 1.3)
+
+PATH
+  remote: .
+  specs:
+    myapp (1.0.0)
+      rack (= 2.2.3)
+
+PATH
+  remote: acme_lib
+  specs:
+    acme_lib (0.0.3)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    nokogiri (1.15.4-x86_64-linux)
+      racc (~> 1.4)
+    rack (2.2.3)
+    rubocop (1.50.0)
+
+PLATFORMS
+  ruby
+  x86_64-linux
+
+DEPENDENCIES
+  rack-test!
+
+BUNDLED WITH
+   2.5.22
+"""
+GEMS = [("RubyGems", "nokogiri", "1.15.4"), ("RubyGems", "rack", "2.2.3"), ("RubyGems", "rubocop", "1.50.0")]
 UV_NOT_SENT = ("PyPI", "uv.lock", "3 package(s) from a path, git or URL source: not sent, not checked")
 UV_RELOCK = ("PyPI", "uv.lock", "without --locked or --frozen, uv sync may update uv.lock first: "
              "packages added since it was written are not checked")
@@ -573,6 +625,70 @@ class UvReaderTests(unittest.TestCase):
         dup = app + x + 'dependencies = [{ name = "y" }]\n' + x.replace("1.0", "2.0") + x.replace('"x"', '"y"')
         for got in self.read_both("version = 1\n" + dup, include_dev=False):
             self.assertEqual(got, ([("PyPI", "x", "1.0"), ("PyPI", "x", "2.0")], 0))
+
+
+class JsonAndGemReaderTests(unittest.TestCase):
+    """cdgate's parsePipfileLock, parseComposerLock and parseGemfileLock; Go's encoding/json rules
+    measured against cdgate (58 comparisons, real files and edge files, no difference)."""
+
+    def test_pipfile(self):
+        self.assertEqual(g.pipfile_lock_packages(PIPFILE_LOCK, False), (PIPFILE_PROD, 2))
+        self.assertEqual(g.pipfile_lock_packages(PIPFILE_LOCK, True),
+                         (PIPFILE_PROD + [("PyPI", "pytest", "7.4.4")], 2))
+        meta = '{"_meta": {}, '
+        cases = {
+            meta + '"Default": {"a": {"VERSION": "==1.0"}}}': ([("PyPI", "a", "1.0")], 0),       # EqualFold
+            meta + '"default": {"a": null, "b": {"version": null}, "c": {"version": "==2"}}}':
+                ([("PyPI", "c", "2")], 2),
+            meta + '"default": {"a": {"version": "==1"}, "a": {"version": "==2"}}}': ([("PyPI", "a", "2")], 0),
+            meta + '"default": {"a": {"version": "===1.0"}}}': ([("PyPI", "a", "=1.0")], 0),
+            meta + '"default": {"a": {"version": 1}}}': None,                 # a wrong kind fails the file
+            meta + '"default": {"a": {"version": 1}, "a": {"version": "==2"}}}': None,  # even if a later key is valid
+            meta + '"default": []}': None,
+            meta + '"default": {}, "develop": {"b": {"version": 5}}}': None,   # develop is decoded even when unused
+            meta + '"default": {}, "Default": {}}': None,                      # two keys, one field: not imitated
+            '{"default": {"a": {"version": "==1"}}}': None,                    # pipenv always writes _meta
+            '{"_meta": {}, "default": {}} trailing': None,
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(g.pipfile_lock_packages(text, False), want)
+
+    def test_composer(self):
+        self.assertEqual(g.composer_lock_packages(COMPOSER_LOCK, False), ([("Packagist", "monolog/monolog", "3.5.0")], 1))
+        self.assertEqual(g.composer_lock_packages(COMPOSER_LOCK, True),
+                         ([("Packagist", "monolog/monolog", "3.5.0"), ("Packagist", "phpunit/phpunit", "10.5.0")], 1))
+        h = '{"content-hash": "x", '
+        cases = {
+            h + '"Packages": [{"Name": "a/b", "VERSION": "1.0", "DIST": {"TYPE": "path"}}]}': ([], 1),
+            h + '"packages": [{"name": "a/b", "version": "1.0", "dist": {"type": 3}}]}': ([("Packagist", "a/b", "1.0")], 0),
+            h + '"packages": [{"name": "a/b", "version": "1.0", "dist": "path"}]}': ([("Packagist", "a/b", "1.0")], 0),
+            h + '"packages": [null, {"name": "a/b", "version": "1.0", "dist": null}]}': ([("Packagist", "a/b", "1.0")], 0),
+            h + '"packages": null}': ([], 0),
+            h + '"packages": ["a"]}': None,
+            h + '"packages": {"name": "a/b"}}': None,
+            h + '"packages": {}}': None,                                          # an object is not an array
+            h + '"packages": [{"name": "a/b", "version": 1}]}': None,
+            h + '"packages": [], "packages-dev": [{"name": 1}]}': None,
+            '{"packages": [{"name": "a/b", "version": "1.0"}]}': None,          # composer always writes content-hash
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(g.composer_lock_packages(text, False), want)
+
+    def test_gemfile(self):
+        self.assertEqual(g.gemfile_lock_packages(GEMFILE_LOCK), (GEMS, 3))  # rack-test, myapp, acme_lib not sent
+        cases = {
+            "GEM\r\n  specs:\r\n    rack (2.2.3)\r\n": ([("RubyGems", "rack", "2.2.3")], 0),
+            "GEM\n  specs:\n     five (1.0)\n    weird (1.0 )\n    tab\t(1.0)\n    ok (1.0)\n": ([("RubyGems", "ok", "1.0")], 0),
+            "PLATFORMS\n  specs:\n    rack (2.2.3)\nGEM\n  specs:\n    ok (1.0)\n": ([("RubyGems", "ok", "1.0")], 0),
+            "GEM\n  specs:\n    x86thing (1.0-x86)\n    ffi (1.15.5-java)\n    a (-x86_64)\n":
+                ([("RubyGems", "x86thing", "1.0"), ("RubyGems", "ffi", "1.15.5"), ("RubyGems", "a", "-x86_64")], 0),
+            "  specs:\n    rack (2.2.3)\n": None,                                  # no section: not a Gemfile.lock
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(g.gemfile_lock_packages(text), want)
 
 
 class LockfileTests(unittest.TestCase):
@@ -796,10 +912,112 @@ class LockfileTests(unittest.TestCase):
                          ([], [("PyPI", "requirements.txt", "not read: the command changes directory first")]))
         self.assertEqual(self.targets("uv pip install -r requirements.txt")[0], [("PyPI", "requests", "2.19.0")])
 
+    def test_pipenv_install_reads_the_lockfile(self):
+        self.write("Pipfile", "[packages]\n")
+        self.write("Pipfile.lock", PIPFILE_LOCK)
+        not_sent = ("PyPI", "Pipfile.lock", "2 package(s) from a git or path source: not sent, not checked")
+        relock = ("PyPI", "Pipfile.lock", "without --deploy or --ignore-pipfile, pipenv install may re-lock first: "
+                  "packages added since Pipfile.lock was written are not checked")
+        dev = PIPFILE_PROD + [("PyPI", "pytest", "7.4.4")]
+        for command, want in (("pipenv sync", (PIPFILE_PROD, [not_sent])), ("pipenv sync --dev", (dev, [not_sent])),
+                              ("pipenv sync -dq", (dev, [not_sent])), ("PIPENV_DEV=1 pipenv sync", (dev, [not_sent])),
+                              ("pipenv install", (PIPFILE_PROD, [not_sent, relock])),
+                              ("pipenv install --deploy", (PIPFILE_PROD, [not_sent])),
+                              ("pipenv install --ignore-pipfile --python 3.12", (PIPFILE_PROD, [not_sent])),
+                              ("pipenv install -i https://d.example/simple --deploy", (PIPFILE_PROD, [not_sent]))):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), want)
+        self.assertEqual(self.targets("pipenv install requests==2.19.0 --dev")[:2], ([("PyPI", "requests", "2.19.0")], []))
+
+    def test_composer_install_reads_the_lockfile(self):
+        self.write("composer.json", "{}")
+        self.write("composer.lock", COMPOSER_LOCK)
+        not_sent = ("Packagist", "composer.lock", "1 package(s) from a path repository: not sent, not checked")
+        prod = [("Packagist", "monolog/monolog", "3.5.0")]
+        for command, want in (("composer install", prod + [("Packagist", "phpunit/phpunit", "10.5.0")]),
+                              ("composer ins --no-dev", prod), ("composer inst -n --no-dev", prod),
+                              ("composer i --no-dev", prod), ("composer -q install --no-dev", prod),
+                              ("COMPOSER_NO_DEV=1 composer install", prod)):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), (want, [not_sent]))
+        self.assertEqual(self.targets("COMPOSER_NO_DEV=true composer install")[0], prod + [("Packagist", "phpunit/phpunit", "10.5.0")])
+        self.assertEqual(self.targets("composer in")[2], False)  # ambiguous (init, install): composer refuses it
+
+    def test_bundle_install_reads_the_lockfile(self):
+        self.write("Gemfile", "source 'https://rubygems.org'\n")
+        self.write("Gemfile.lock", GEMFILE_LOCK)
+        not_sent = ("RubyGems", "Gemfile.lock", "3 gem(s) from a git or path source: not sent, not checked")
+        resolve = ("RubyGems", "Gemfile.lock", "without --frozen or --deployment, bundle install may re-resolve first: "
+                   "gems added to the Gemfile since Gemfile.lock was written are not checked")
+        with mock.patch.dict(os.environ, {"HOME": self.cwd}):
+            for command in ("bundle install --frozen", "bundle --frozen", "bundle i --deployment", "bundle ins --frozen",
+                            "BUNDLE_FROZEN=true bundle install", "bundle install --jobs 4 --frozen"):
+                with self.subTest(command=command):
+                    found, skipped, seen = self.targets(command)
+                    self.assertTrue(seen)
+                    self.assertEqual((found, skipped), (GEMS, [not_sent]))
+            self.assertEqual(self.targets("bundle")[:2], (GEMS, [not_sent, resolve]))
+            self.write(".bundle/config", '---\nBUNDLE_FROZEN: "true"\n')
+            self.assertEqual(self.targets("bundle install")[:2], (GEMS, [not_sent]))
+            self.assertEqual(self.targets("bundle --version")[2], False)
+            self.assertEqual(self.targets("bundle exec rake")[2], False)
+
+    def test_pipenv_composer_bundle_problems_are_reported(self):
+        def only(command, want):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), ([], [want]))
+        with mock.patch.dict(os.environ, {"HOME": self.cwd}):
+            only("pipenv sync", ("PyPI", "Pipfile.lock", "no Pipfile in this directory: pipenv looks in parent "
+                                 "directories, not read"))
+            only("composer install", ("Packagist", "composer.lock", "no composer.json in this directory: composer looks "
+                                      "in parent directories, not read"))
+            only("bundle install", ("RubyGems", "Gemfile.lock", "no Gemfile in this directory: bundler looks in parent "
+                                    "directories, not read"))
+            self.write("Pipfile", "")
+            self.write("composer.json", "{}")
+            self.write("Gemfile", "")
+            only("pipenv sync", ("PyPI", "Pipfile.lock", "no Pipfile.lock: versions are chosen at install time, not checked"))
+            only("composer install", ("Packagist", "composer.lock",
+                                      "no composer.lock: versions are chosen at install time, not checked"))
+            only("bundle install", ("RubyGems", "Gemfile.lock",
+                                    "no Gemfile.lock: versions are chosen at install time, not checked"))
+            for command, want in (
+                    ("cd sub && pipenv sync", ("PyPI", "Pipfile.lock", "not read: the command changes directory first")),
+                    ("PIPENV_PIPFILE=x/Pipfile pipenv sync", ("PyPI", "Pipfile.lock", "not read: another Pipfile is named")),
+                    ("pipenv install --skip-lock", ("PyPI", "Pipfile.lock",
+                                                    "not read: --skip-lock resolves versions at install time, not checked")),
+                    ("pipenv sync --categories docs", ("PyPI", "Pipfile.lock",
+                                                       "not read: this install leaves part of the lockfile out")),
+                    ("composer install -d sub", ("Packagist", "composer.lock",
+                                                 "not read: another project directory or composer.json is named")),
+                    ("composer -d sub install", ("Packagist", "composer.lock",
+                                                 "not read: another project directory or composer.json is named")),
+                    ("composer -dsub install", ("Packagist", "composer.lock",
+                                                "not read: another project directory or composer.json is named")),
+                    ("composer install -nd sub", ("Packagist", "composer.lock",
+                                                  "not read: another project directory or composer.json is named")),
+                    ("composer --working-dir=sub install", ("Packagist", "composer.lock",
+                                                            "not read: another project directory or composer.json is named")),
+                    ("COMPOSER=other.json composer install", ("Packagist", "composer.lock",
+                                                              "not read: another project directory or composer.json is named")),
+                    ("bundle install --gemfile=x/Gemfile", ("RubyGems", "Gemfile.lock", "not read: another Gemfile is named")),
+                    ("BUNDLE_GEMFILE=x bundle", ("RubyGems", "Gemfile.lock", "not read: another Gemfile is named")),
+                    ("bundle install --without development", ("RubyGems", "Gemfile.lock",
+                                                              "not read: this install leaves part of the lockfile out"))):
+                only(command, want)
+            self.write(".bundle/config", '---\nBUNDLE_GEMFILE: "other/Gemfile"\n')
+            only("bundle install", ("RubyGems", "Gemfile.lock", "not read: another Gemfile is named"))
+        self.write("Pipfile.lock", "{}")
+        self.assertEqual(self.targets("pipenv sync")[1], [("PyPI", "Pipfile.lock", "not a lockfile pipenv writes, not read")])
+
     def test_other_lockfile_installs_are_reported_not_silent(self):
-        for command, lockfile in (("bun install", "bun.lock"),
-                                  ("pipenv sync", "Pipfile.lock"), ("composer install", "composer.lock"),
-                                  ("bundle install", "Gemfile.lock")):
+        for command, lockfile in (("bun install", "bun.lock"), ("bun i", "bun.lock")):
             with self.subTest(command=command):
                 found, skipped, seen = self.targets(command)
                 self.assertTrue(seen)
@@ -1084,6 +1302,27 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(all(set(x) == {"ecosystem", "name", "version"} for x in body["packages"]))
         for private in ("secret-project", "mylib", "plain", "six", "member", "app"):
             self.assertNotIn(private, json.dumps(body))
+
+    def test_pipenv_composer_bundle_send_only_registry_packages(self):
+        cases = ((("Pipfile", "Pipfile.lock"), PIPFILE_LOCK, "pipenv sync", PIPFILE_PROD, ("locallib", "six")),
+                 (("composer.json", "composer.lock"), COMPOSER_LOCK, "composer install --no-dev",
+                  [("Packagist", "monolog/monolog", "3.5.0")], ("acme/lib",)),
+                 (("Gemfile", "Gemfile.lock"), GEMFILE_LOCK, "bundle install --frozen", GEMS,
+                  ("myapp", "acme_lib", "rack-test")))
+        for (manifest, lockfile), text, command, want, private in cases:
+            with self.subTest(command=command), tempfile.TemporaryDirectory(prefix="secret-project-") as d:
+                for name, body in ((manifest, "{}" if manifest.endswith(".json") else ""), (lockfile, text)):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write(body)
+                self.requests.clear()
+                p = self.run_hook({"tool_name": "Bash", "cwd": d, "tool_input": {"command": command}},
+                                  {"HOME": d})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+                _, _, body = self.requests[0]
+                self.assertEqual([(x["ecosystem"], x["name"], x["version"]) for x in body["packages"]], want)
+                for name in private + ("secret-project",):
+                    self.assertNotIn(name, json.dumps(body))
 
     def test_non_install_and_other_tools_make_no_request(self):
         for event in ({"tool_name": "Bash", "tool_input": {"command": "ls"}},

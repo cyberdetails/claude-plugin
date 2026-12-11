@@ -8,7 +8,9 @@ API whether that version has a known vulnerability. Installs from a file are
 read locally: `pip install -r <file>` (pinned lines), `npm install` /
 `npm ci` without package arguments (package-lock.json or npm-shrinkwrap.json),
 `pnpm install` (pnpm-lock.yaml), `yarn` / `yarn install` (yarn.lock),
-`poetry install` / `poetry sync` (poetry.lock) and `uv sync` (uv.lock).
+`poetry install` / `poetry sync` (poetry.lock), `uv sync` (uv.lock),
+`pipenv sync` / `pipenv install` (Pipfile.lock), `composer install`
+(composer.lock) and `bundle install` (Gemfile.lock).
 Only ecosystem, package name and version leave the machine: never the command,
 a path, file contents or the environment.
 
@@ -39,7 +41,7 @@ import urllib.request
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DEFAULT_API = "https://cyberdetails.org"
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
@@ -85,9 +87,6 @@ CHDIR = {"cd", "pushd", "popd"}
 # Installs from a lockfile this hook does not read: reported, never silent.
 LOCKFILE_INSTALLS = {
     ("bun", "install"): "bun.lock", ("bun", "i"): "bun.lock",
-    ("pipenv", "install"): "Pipfile.lock", ("pipenv", "sync"): "Pipfile.lock",
-    ("composer", "install"): "composer.lock", ("bundle", "install"): "Gemfile.lock",
-    ("bundle", ""): "Gemfile.lock",
 }
 
 # yarn.lock entry header (cdgate devgraph.go yarnPattern / yarnAlias). Go's \s is [\t\n\f\r ].
@@ -122,6 +121,18 @@ UV_PART_FLAGS = {"--no-dev", "--only-dev", "--no-group", "--no-default-groups", 
                  "--no-install-package", "--no-extra"}
 UV_PART_ENV = {"UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS"}
 UV_SHORT_VALUE = "pifCP"  # short options of `uv sync` that take a value (-P is --upgrade-package)
+# Environment read for these tools' decisions (the rest of the environment is never looked at).
+ENV_PREFIXES = ("UV_", "PIPENV_", "COMPOSER", "BUNDLE_")
+# pipenv (click, measured with 2024.4.1): no abbreviations; unknown flags become package names.
+PIPENV_VALUE_FLAGS = {"-e", "--editable", "-r", "--requirements", "-i", "--index", "--categories",
+                      "--extra-pip-args", "--python", "--pypi-mirror"}
+# composer (Symfony console, measured with 2.x): a command may be shortened (`ins`, `inst`), options
+# may not; `-d/path` and `--working-dir=path` name another project.
+COMPOSER_GLOBAL_VALUE = {"-d", "--working-dir"}
+# bundler (Thor, measured with Ruby 3.3): `bundle` alone installs; a command may be shortened.
+BUNDLE_NOT_INSTALL = {"-v", "--version", "-V", "--verbose-version", "-h", "--help"}
+GEM_SPEC = re.compile(r"^    ([A-Za-z0-9_.\-]+) \(([^)\t\n\f\r ]+)\)\Z")
+GEM_PLATFORMS = ("-x86", "-arm", "-aarch64", "-java", "-universal", "-mingw", "-darwin", "-linux")
 
 # Server text that is echoed back to Claude or the user.
 CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
@@ -1121,6 +1132,155 @@ def uv_lock_packages(text: str, include_dev: bool) -> Optional[Tuple[List[Packag
     return out, outside
 
 
+class GoObject(list):
+    """A JSON object as (key, value) pairs in document order, for Go's encoding/json rules."""
+
+
+def go_json(text: str) -> object:
+    """Decoded JSON with objects as GoObject; raises ValueError (or RecursionError)."""
+    return json.loads(text, object_pairs_hook=GoObject)
+
+
+def go_json_is(value: object, kind: Optional[type]) -> bool:
+    if kind is None:
+        return True
+    if kind is list:
+        return isinstance(value, list) and not isinstance(value, GoObject)
+    return isinstance(value, kind)
+
+
+def go_json_struct(obj: object, fields: Dict[str, Optional[type]]) -> Optional[dict]:
+    """{field: value} as encoding/json fills a struct: keys match by EqualFold and JSON null leaves
+    the field as it was. None when the decode fails (the value is not an object or null, or a key
+    gives a field a value of the wrong kind) and when two keys fill one field: encoding/json then
+    merges maps and reuses slice elements, which this reader does not imitate."""
+    if obj is None:
+        return {}
+    if not isinstance(obj, GoObject):
+        return None
+    out: dict = {}
+    for key, value in obj:
+        f = go_fold(key)
+        if f not in fields or value is None:
+            continue
+        if f in out or not go_json_is(value, fields[f]):
+            return None
+        out[f] = value
+    return out
+
+
+def go_json_map(obj: object, kind: Dict[str, Optional[type]]) -> Optional[Dict[str, dict]]:
+    """A JSON object decoded into Go's map[string]struct: every value is decoded (a repeated
+    name: the last one wins); None when any of them fails."""
+    if obj is None:
+        return {}
+    if not isinstance(obj, GoObject):
+        return None
+    out: Dict[str, dict] = {}
+    for key, value in obj:
+        entry = go_json_struct(value, kind)
+        if entry is None:
+            return None
+        out[key] = entry
+    return out
+
+
+def pipfile_lock_packages(text: str, include_dev: bool) -> Optional[Tuple[List[Package], int]]:
+    """Pipfile.lock -> (packages, entries without an exact pin: git or path, not sent), as cdgate's
+    parsePipfileLock reads it. None if it is not a lockfile pipenv writes."""
+    try:
+        doc = go_json(text)
+    except (ValueError, RecursionError):
+        return None
+    top = go_json_struct(doc, {"default": GoObject, "develop": GoObject})
+    if top is None or not any(k == "_meta" for k, _ in doc):  # top is None unless doc is an object or null
+        return None  # pipenv always writes `_meta`; cdgate does not ask for it
+    sections = {name: go_json_map(top.get(name), {"version": str}) for name in ("default", "develop")}
+    if None in sections.values():
+        return None  # Go decodes both sections before it looks at either
+    out: List[Package] = []
+    local = 0
+    for section in ("default", "develop") if include_dev else ("default",):
+        table = sections[section]
+        for name in sorted(table):
+            version = table[name].get("version", "")
+            pin = version[2:] if version.startswith("==") else version
+            if pin == version:
+                local += 1  # a git or path dependency
+                continue
+            n, v = clean(name, 214), clean(pin, 100)
+            if n and v:
+                out.append(("PyPI", n, v))
+    return out, local
+
+
+def composer_lock_packages(text: str, include_dev: bool) -> Optional[Tuple[List[Package], int]]:
+    """composer.lock -> (packages, path-repository packages: not sent), as cdgate's
+    parseComposerLock reads it. None if it is not a lockfile composer writes."""
+    try:
+        doc = go_json(text)
+    except (ValueError, RecursionError):
+        return None
+    top = go_json_struct(doc, {"packages": list, "packages-dev": list})
+    if top is None or not any(k == "content-hash" for k, _ in doc):
+        return None  # composer always writes `content-hash`
+    sections = {}
+    for name in ("packages", "packages-dev"):
+        entries = [go_json_struct(e, {"name": str, "version": str, "dist": None}) for e in top.get(name, [])]
+        if None in entries:
+            return None
+        sections[name] = entries
+    out: List[Package] = []
+    local = 0
+    for section in ("packages", "packages-dev") if include_dev else ("packages",):
+        for f in sections[section]:
+            dist = go_json_struct(f.get("dist"), {"type": str}) if "dist" in f else None
+            if dist is not None and dist.get("type") == "path":
+                local += 1  # a path repository: the user's own code
+                continue
+            n, v = clean(f.get("name", ""), 214), clean(f.get("version", ""), 100)
+            if n and v:
+                out.append(("Packagist", n, v))
+    return out, local
+
+
+def gemfile_lock_packages(text: str) -> Optional[Tuple[List[Package], int]]:
+    """Gemfile.lock -> (gems, gems from a git or path source: not sent), as cdgate's
+    parseGemfileLock reads it. None if it is not a lockfile bundler writes."""
+    lines = go_lines(text)
+    if not any(line in ("GEM", "GIT", "PATH", "PLATFORMS", "DEPENDENCIES") for line in lines):
+        return None
+    out: List[Package] = []
+    in_gem = in_specs = local_section = False
+    local = 0
+    for line in lines:
+        if line in ("GEM", "GIT", "PATH"):
+            in_gem, in_specs, local_section = True, False, line != "GEM"
+            continue
+        if line != "" and line[0] != " ":
+            in_gem = in_specs = False
+            continue
+        if in_gem and line.strip(GO_SPACE) == "specs:":
+            in_specs = True
+            continue
+        m = GEM_SPEC.match(line) if in_specs else None
+        if m is None:
+            continue
+        if local_section:
+            local += 1
+            continue
+        version = m.group(2)
+        for plat in GEM_PLATFORMS:  # "nokogiri (1.15.4-x86_64-linux)" -> 1.15.4
+            i = version.find(plat)
+            if i > 0:
+                version = version[:i]
+                break
+        n, v = clean(m.group(1), 214), clean(version, 100)
+        if n and v:
+            out.append(("RubyGems", n, v))
+    return out, local
+
+
 def from_requirements(base: Optional[str], files: List[str], found: List[Package],
                       skipped: List[Unchecked]) -> None:
     for name in files:
@@ -1310,12 +1470,148 @@ def uv_hoist(rest: List[str]) -> Tuple[List[str], List[str]]:
     return rest, []
 
 
-def hoist_subcommand(rest: List[str], poetry: bool = False) -> List[str]:
+def from_pipenv_lock(sub: str, base: Optional[str], args: List[str], env: Dict[str, str],
+                     found: List[Package], skipped: List[Unchecked]) -> None:
+    """`pipenv sync` and `pipenv install` without packages install Pipfile.lock: the default
+    packages, and the develop ones with --dev."""
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+    shorts = short_letters(args, "eri")
+    if base is None:
+        why = "not read: the command changes directory first"
+    elif "PIPENV_PIPFILE" in env:
+        why = "not read: another Pipfile is named"
+    elif not os.path.isfile(os.path.join(base, "Pipfile")):
+        why = "no Pipfile in this directory: pipenv looks in parent directories, not read"
+    elif "--skip-lock" in flags or "PIPENV_SKIP_LOCK" in env:
+        why = "not read: --skip-lock resolves versions at install time, not checked"
+    elif "--categories" in flags or "PIPENV_CATEGORIES" in env:
+        why = "not read: this install leaves part of the lockfile out"
+    else:
+        why = ""
+    if why:
+        skipped.append(("PyPI", "Pipfile.lock", why))
+        return
+    text, why = read_local(base, "Pipfile.lock")
+    if text is None:
+        skipped.append(("PyPI", "Pipfile.lock", "no Pipfile.lock: versions are chosen at install time, not checked"
+                        if why == "file not found, not read" else why))
+        return
+    result = pipfile_lock_packages(text, include_dev="--dev" in flags or "d" in shorts or "PIPENV_DEV" in env)
+    if result is None:
+        skipped.append(("PyPI", "Pipfile.lock", "not a lockfile pipenv writes, not read"))
+        return
+    found.extend(result[0])
+    if result[1]:
+        skipped.append(("PyPI", "Pipfile.lock", f"{result[1]} package(s) from a git or path source: not sent, not checked"))
+    if sub == "install" and not (flags & {"--deploy", "--ignore-pipfile"} or env_true(env.get("PIPENV_DEPLOY"))
+                                 or env_true(env.get("PIPENV_IGNORE_PIPFILE"))):
+        skipped.append(("PyPI", "Pipfile.lock", "without --deploy or --ignore-pipfile, pipenv install may re-lock "
+                        "first: packages added since Pipfile.lock was written are not checked"))
+
+
+def from_composer_lock(base: Optional[str], args: List[str], env: Dict[str, str], found: List[Package],
+                       skipped: List[Unchecked]) -> None:
+    """`composer install` installs composer.lock (also when composer.json has changed since:
+    composer warns and keeps the lock), require-dev unless --no-dev."""
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+    if base is None:
+        why = "not read: the command changes directory first"
+    elif "--working-dir" in flags or "d" in short_letters(args, "d") or "COMPOSER" in env:
+        why = "not read: another project directory or composer.json is named"
+    elif not os.path.isfile(os.path.join(base, "composer.json")):
+        why = "no composer.json in this directory: composer looks in parent directories, not read"
+    else:
+        why = ""
+    if why:
+        skipped.append(("Packagist", "composer.lock", why))
+        return
+    text, why = read_local(base, "composer.lock")
+    if text is None:
+        skipped.append(("Packagist", "composer.lock", "no composer.lock: versions are chosen at install time, not checked"
+                        if why == "file not found, not read" else why))
+        return
+    # COMPOSER_NO_DEV=1 was measured; another value counts as unset (more is checked, never less).
+    result = composer_lock_packages(text, include_dev="--no-dev" not in flags and env.get("COMPOSER_NO_DEV") != "1")
+    if result is None:
+        skipped.append(("Packagist", "composer.lock", "not a lockfile composer writes, not read"))
+        return
+    found.extend(result[0])
+    if result[1]:
+        skipped.append(("Packagist", "composer.lock",
+                        f"{result[1]} package(s) from a path repository: not sent, not checked"))
+
+
+def bundle_config(base: str) -> str:
+    """The project's and the user's bundler settings, read here only."""
+    text = ""
+    for path in (os.path.join(base, ".bundle", "config"), os.path.join(os.path.expanduser("~"), ".bundle", "config")):
+        t, _ = read_local("/", path)
+        text += (t or "") + "\n"
+    return text
+
+
+def from_bundle_lock(base: Optional[str], args: List[str], env: Dict[str, str], found: List[Package],
+                     skipped: List[Unchecked]) -> None:
+    """`bundle` / `bundle install` install Gemfile.lock. It does not mark groups, so every gem is checked."""
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+    config = bundle_config(base) if base is not None else ""
+    if base is None:
+        why = "not read: the command changes directory first"
+    elif "--gemfile" in flags or env.keys() & {"BUNDLE_GEMFILE", "BUNDLE_APP_CONFIG"} or \
+            re.search(r"^BUNDLE_GEMFILE:", config, re.MULTILINE):
+        why = "not read: another Gemfile is named"
+    elif not os.path.isfile(os.path.join(base, "Gemfile")):
+        why = "no Gemfile in this directory: bundler looks in parent directories, not read"
+    elif "--without" in flags or "BUNDLE_WITHOUT" in env:
+        why = "not read: this install leaves part of the lockfile out"
+    else:
+        why = ""
+    if why:
+        skipped.append(("RubyGems", "Gemfile.lock", why))
+        return
+    text, why = read_local(base, "Gemfile.lock")
+    if text is None:
+        skipped.append(("RubyGems", "Gemfile.lock", "no Gemfile.lock: versions are chosen at install time, not checked"
+                        if why == "file not found, not read" else why))
+        return
+    result = gemfile_lock_packages(text)
+    if result is None:
+        skipped.append(("RubyGems", "Gemfile.lock", "not a lockfile bundler writes, not read"))
+        return
+    found.extend(result[0])
+    if result[1]:
+        skipped.append(("RubyGems", "Gemfile.lock", f"{result[1]} gem(s) from a git or path source: not sent, not checked"))
+    frozen = flags & {"--frozen", "--deployment"} or any(env_true(env.get(k)) for k in ("BUNDLE_FROZEN", "BUNDLE_DEPLOYMENT")) \
+        or re.search(r'^BUNDLE_(FROZEN|DEPLOYMENT): "?true"?[\t ]*$', config, re.MULTILINE)
+    if not frozen:
+        skipped.append(("RubyGems", "Gemfile.lock", "without --frozen or --deployment, bundle install may re-resolve "
+                        "first: gems added to the Gemfile since Gemfile.lock was written are not checked"))
+
+
+def short_letters(args: List[str], value_letters: str) -> set:
+    """The letters of bundled short options (`-qU` -> {q, U}); a letter that takes a value ends
+    the token (`-p3.12` -> {p})."""
+    out: set = set()
+    for a in args:
+        if a.startswith("-") and not a.startswith("--"):
+            for c in a[1:]:
+                out.add(c)
+                if c in value_letters:
+                    break
+    return out
+
+
+def composer_takes_value(arg: str) -> bool:
+    return arg in COMPOSER_GLOBAL_VALUE
+
+
+def hoist_subcommand(rest: List[str], poetry: bool = False, composer: bool = False) -> List[str]:
     """`pnpm -C dir install x` -> `install -C dir x`: global flags move after the subcommand."""
     lead: List[str] = []
     i = 0
     while i < len(rest) and rest[i].startswith("-"):
-        takes = poetry_option(rest[i])[1] if poetry else rest[i] in LEADING_VALUE_FLAGS
+        takes = poetry_option(rest[i])[1] if poetry else composer_takes_value(rest[i]) if composer \
+            else rest[i] in LEADING_VALUE_FLAGS
         take = 2 if takes else 1
         lead.extend(rest[i:i + take])
         i += take
@@ -1342,8 +1638,8 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
             shell_vars.update(assigned)
             shell_vars.update(t.split("=", 1) for t in tokens[1:] if ASSIGNMENT.match(t))
             continue
-        env = {k: v for k, v in os.environ.items() if k.startswith("UV_")}
-        env.update((k, v) for k, v in {**shell_vars, **assigned}.items() if k.startswith("UV_"))
+        env = {k: v for k, v in os.environ.items() if k.startswith(ENV_PREFIXES)}
+        env.update((k, v) for k, v in {**shell_vars, **assigned}.items() if k.startswith(ENV_PREFIXES))
         prog = os.path.basename(tokens[0])
         rest = tokens[1:]
         if prog in CHDIR:
@@ -1360,8 +1656,12 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
                 rest = rest + lead  # the location check reads them
         if prog == "uv" and rest[:1] == ["pip"]:
             prog, rest = "pip", rest[1:]
-        if prog in ("pnpm", "yarn", "poetry"):
-            rest = hoist_subcommand(rest, poetry=prog == "poetry")
+        if prog in ("pnpm", "yarn", "poetry", "composer"):
+            rest = hoist_subcommand(rest, poetry=prog == "poetry", composer=prog == "composer")
+        if prog == "bundle" and (not rest or rest[0].startswith("-")):
+            if set(rest) & BUNDLE_NOT_INSTALL:
+                continue  # `bundle --version`
+            rest = [""] + rest  # Thor's default command is install
         sub = rest[0] if rest else ""
         args = rest[1:]
         if prog == "npm" and (sub == "ci" or (sub in ("install", "i", "in") and not package_args(args))):
@@ -1377,6 +1677,25 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
         elif prog == "uv" and sub == "sync":
             seen = True
             from_uv_lock(base, args, env, found, skipped)
+        elif prog == "pipenv" and (sub == "sync" or (sub == "install" and not any(
+                f is None or f in ("-r", "--requirements", "-e", "--editable")
+                for _, f in positional(args, PIPENV_VALUE_FLAGS)))):
+            seen = True
+            from_pipenv_lock(sub, base, args, env, found, skipped)
+        elif prog == "pipenv" and sub == "install":
+            seen = True  # named packages or a requirements file: pipenv adds them and re-locks
+            named = positional(args, PIPENV_VALUE_FLAGS)
+            pypi_specs([x for x, f in named if f is None], found, skipped)
+            from_requirements(base, [x for x, f in named if f in ("-r", "--requirements")], found, skipped)
+            for x, f in named:
+                if f in ("-e", "--editable"):
+                    skipped.append(("PyPI", x, "editable package, not checked"))
+        elif prog == "composer" and (sub == "i" or (len(sub) >= 3 and "install".startswith(sub))):
+            seen = True
+            from_composer_lock(base, args, env, found, skipped)
+        elif prog == "bundle" and (sub in ("", "i") or (len(sub) >= 3 and "install".startswith(sub))):
+            seen = True
+            from_bundle_lock(base, args, env, found, skipped)
         elif (prog, sub) in LOCKFILE_INSTALLS and not (prog == "bun" and package_args(args)):
             seen = True
             lockfile = LOCKFILE_INSTALLS[(prog, sub)]
