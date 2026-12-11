@@ -1,5 +1,5 @@
 {
-  "description": "CyberDetails install guard: checks exact-version package installs against known vulnerabilities before they run",
+  "description": "CyberDetails install guard: checks package installs against known vulnerabilities before they run, and checks the versions an install without an exact version put in place right after it runs",
   "hooks": {
     "PreToolUse": [
       {
@@ -8,7 +8,39 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/install_guard.py"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/install_guard.py"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/install_guard.py"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/install_guard.py"
+            ],
             "timeout": 15
           }
         ]

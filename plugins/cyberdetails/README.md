@@ -15,7 +15,8 @@ about to install, whether named on the command line or read from a file:
 | Known-exploited vulnerability (CISA / VulnCheck KEV, active exploitation), a malicious package, or a compromised release that shipped malware | The command is blocked. Claude is told the advisory and the version to use instead (for a malicious package: remove it). |
 | High-urgency vulnerability | You are asked to confirm. |
 | Lower urgency, or no known vulnerability | The command runs. |
-| Not checked (no exact version, a lockfile the hook does not read, the API could not be reached) | The command runs, and Claude is told what was not checked. |
+| Not checked (a lockfile the hook does not read, the API could not be reached) | The command runs, and Claude is told what was not checked. |
+| No exact version (`npm install express`) | The command runs; the version it got is checked right after it (see below). |
 
 Recognised installs: `npm`/`pnpm`/`bun install|add`, `yarn add`, `pip install`
 (also `python -m pip`, `uv pip`), `uv add`, `poetry add`, `pipx install`,
@@ -67,11 +68,31 @@ Installs from a file are read on your machine with the same rules as cdgate:
   are reported as not read.
 - `bun install`: not read yet; Claude is told the lockfile was not checked.
 
-Up to 1,000 packages per command are checked, in requests of 500. Only exact
-versions are checked (`lodash@4.17.20`, `requests==2.19.0`,
-`mod@v1.2.3`, `serde@=1.0.100`). A range or a tag (`^4.17.0`, `latest`) cannot be
-looked up before the package manager resolves it; check the lockfile afterwards
-with [cdgate](https://github.com/cyberdetails/cdgate).
+Up to 1,000 packages per command are checked, in requests of 500. Before the
+install, only exact versions are checked (`lodash@4.17.20`, `requests==2.19.0`,
+`mod@v1.2.3`, `serde@=1.0.100`): a range or a tag (`express`, `^4.17.0`,
+`latest`) is chosen by the package manager when it runs, and asking a public
+registry first could send the name of a private package there.
+
+**After an install without an exact version** (a `PostToolUse` hook, and
+`PostToolUseFailure` for a command that failed later, as in
+`npm install x && npm test`), the version it got is read on your machine and
+checked:
+
+- `npm` from `package-lock.json`, `pnpm` from `pnpm-lock.yaml` and its output,
+  `yarn` from `yarn.lock` and its output, `bun` from its output;
+- `pip` and `uv pip` from their output (`Successfully installed ...`,
+  ` + name==version`), which also lists what the install pulled in; `uv add`,
+  `poetry add` and `pipenv install` from their lockfile and output; `pipx` from
+  its output.
+
+A known-exploited or malicious version is reported to Claude as blocking: it is
+installed by then, so Claude is told to replace or remove it before going on
+and to tell you. High-risk versions are reported to Claude. When the version
+cannot be found (`pip install -q`, a global npm install, another directory),
+Claude is told it was not checked. Output is read only after a command the hook
+recognised as such an install; `cargo`, `go`, `gem` and `composer` versionless
+installs are not checked after the fact yet.
 
 **MCP connector** (`.mcp.json`). Search vulnerabilities, check product versions
 and dependency lists, read advisory details. Read-only public data.

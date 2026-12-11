@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CyberDetails install guard: a Claude Code PreToolUse hook for Bash.
+"""CyberDetails install guard: Claude Code PreToolUse and PostToolUse hooks for Bash.
 
 Before Claude runs a package install that names an exact version
 (`npm install lodash@4.17.20`, `pip install requests==2.19.0`,
@@ -20,6 +20,9 @@ a path, file contents or the environment.
 - Anything else runs. Packages that were not checked (no exact version, a
   lockfile this hook does not read, an API that could not be reached) are
   listed for Claude, so a missing check never reads as a clean one.
+- After an install without an exact version (PostToolUse, PostToolUseFailure),
+  the version it got is read from the lockfile or the tool's output and
+  checked; Claude is told to replace a blocked one at once.
 
 The hook fails open: a crash or a timeout lets the command run, as Claude Code
 does for any hook that exits with a code other than 0 or 2. Standard library
@@ -38,10 +41,10 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 DEFAULT_API = "https://cyberdetails.org"
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
@@ -1618,9 +1621,12 @@ def hoist_subcommand(rest: List[str], poetry: bool = False, composer: bool = Fal
     return rest[i:i + 1] + lead + rest[i + 1:] if i < len(rest) else [""] + lead
 
 
-def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Package], List[Unchecked], bool]:
+def install_targets(command: str, cwd: Optional[str] = None,
+                    versionless: Optional[List["Versionless"]] = None) -> Tuple[List[Package], List[Unchecked], bool]:
     """(packages to query, packages not checked, whether an install was seen).
-    `cwd` is the directory relative file names are read from (Claude Code's `cwd`)."""
+    `cwd` is the directory relative file names are read from (Claude Code's `cwd`).
+    `versionless`, when given, receives the installs that named a package without an exact
+    version, with what the check after the install needs to find the version it got."""
     found: List[Package] = []
     skipped: List[Unchecked] = []
     base: Optional[str] = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd()
@@ -1664,6 +1670,7 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
             rest = [""] + rest  # Thor's default command is install
         sub = rest[0] if rest else ""
         args = rest[1:]
+        before = len(skipped)
         if prog == "npm" and (sub == "ci" or (sub in ("install", "i", "in") and not package_args(args))):
             seen = True
             from_npm_lock(base, args, found, skipped)
@@ -1740,6 +1747,9 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
         elif prog == "uv" and sub == "tool" and args[:1] == ["install"]:
             seen = True
             pypi_specs([uvx_to_pip(x) for x in args[1:]], found, skipped)
+        if versionless is not None:
+            versionless.extend(Versionless(prog, sub, base, args, env, eco, name)
+                               for eco, name, why in skipped[before:] if why == "no exact version")
     unique = list(dict.fromkeys(found))
     return unique, list(dict.fromkeys(skipped)), seen
 
@@ -1862,12 +1872,9 @@ def listed(lines: List[str]) -> List[str]:
     return lines[:MAX_LISTED] + ([f"and {len(lines) - MAX_LISTED} more package(s)"] if len(lines) > MAX_LISTED else [])
 
 
-def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
-    """Hook output for one Bash command, or None to stay silent."""
-    packages, skipped, seen = install_targets(command, cwd)
-    if not seen:
-        return None
-    notes = [f"{n} ({e}): {r}" if e else f"{n}: {r}" for e, n, r in skipped]
+def check(packages: List[Package], notes: List[str]) -> Tuple[List[str], List[str]]:
+    """Asks the API about `packages`: (blocked lines, high-risk lines); what could not be
+    checked is appended to `notes`."""
     over = packages[MAX_PACKAGES:]
     packages = packages[:MAX_PACKAGES]
     if over:
@@ -1911,11 +1918,23 @@ def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
             elif row.get("status") in ("unverified", "not_checked"):
                 unchecked.append(f"{label(pkg)}: the version could not be compared, not verified")
         notes += listed(unchecked)
+    return blocked, high
+
+
+def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
+    """Hook output for one Bash command, or None to stay silent."""
+    packages, skipped, seen = install_targets(command, cwd)
+    if not seen:
+        return None
+    notes = [f"{n} ({e}): {r}" if e else f"{n}: {r}" for e, n, r in skipped]
+    blocked, high = check(packages, notes)
     context = None
     if notes:
         context = ("CyberDetails install guard did not check everything: " + "; ".join(notes)
                    + ". An unchecked package is not a clean result; `cdgate scan` on the lockfile "
                      "checks the full dependency tree.")
+        if any(why == "no exact version" for _, _, why in skipped):
+            context += " A package without an exact version is checked right after the install, at the version it got."
     if blocked:
         reason = ("CyberDetails blocked this install. " + " | ".join(listed(blocked))
                   + (" | Also high risk: " + " | ".join(listed(high)) if high else ""))
@@ -1933,6 +1952,141 @@ def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
     return {"hookSpecificOutput": out}
 
 
+# ---------------------------------------------------------------- after the install
+
+class Versionless(NamedTuple):
+    """An install that named a package without an exact version (`npm install express`)."""
+    prog: str
+    sub: str
+    base: Optional[str]
+    args: List[str]
+    env: Dict[str, str]
+    eco: str
+    name: str
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Output lines measured in disposable containers (2026-12-11): pip 24, uv 0.9.9, poetry 2.1.3,
+# pipx, pnpm 9.15, yarn 1.22, bun 1.1. Each lists packages this install put in place.
+PIP_INSTALLED = re.compile(r"^Successfully installed (.+)$")
+PIP_SATISFIED = re.compile(r"^Requirement already satisfied: ([A-Za-z0-9][A-Za-z0-9._-]*) in .* \(([^\s()]+)\)$")
+UV_INSTALLED = re.compile(r"^ \+ ([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s]+)$")
+POETRY_INSTALLED = re.compile(r"^\s*- (?:Installing|Updating|Downgrading) ([A-Za-z0-9][A-Za-z0-9._-]*) "
+                              r"\((?:[^()]* -> )?([^\s()]+)\)$")
+PIPX_INSTALLED = re.compile(r"^\s*installed package ([A-Za-z0-9][A-Za-z0-9._-]*) ([^\s,]+),")
+PNPM_ADDED = re.compile(r"^\+ ((?:@[^/\s]+/)?[^@\s]+) ([^\s]+)(?: \(.*\))?$")
+YARN_ADDED = re.compile(r"^(?:info )?[\u2514\u251c]\u2500 ((?:@[^/\s]+/)?[^@\s]+)@([^\s]+)$")
+BUN_ADDED = re.compile(r"^installed ((?:@[^/\s]+/)?[^@\s]+)@([^\s]+)")
+NPM_LOCATION_POST = NPM_LOCATION_FLAGS | {"-g", "--global", "--location"}
+
+
+def canonical(name: str) -> str:
+    """PEP 503 name: `Flask_Cors` and `flask-cors` are one project."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def installed_from_output(output: str) -> Tuple[List[Package], List[Package]]:
+    """(packages the output says were installed, packages it says were already there)."""
+    new: List[Package] = []
+    present: List[Package] = []
+    for line in go_lines(ANSI.sub("", output)):
+        m = PIP_INSTALLED.match(line)
+        if m:
+            for token in m.group(1).split():
+                name, _, version = token.rpartition("-")
+                if PYPI_NAME.match(name) and PYPI_EXACT.match(version):
+                    new.append(("PyPI", name, version))
+            continue
+        m = PIP_SATISFIED.match(line)
+        if m:
+            present.append(("PyPI", m.group(1), m.group(2)))
+            continue
+        for rx, eco in ((UV_INSTALLED, "PyPI"), (POETRY_INSTALLED, "PyPI"), (PIPX_INSTALLED, "PyPI"),
+                        (PNPM_ADDED, "npm"), (YARN_ADDED, "npm"), (BUN_ADDED, "npm")):
+            m = rx.match(line)
+            if m is None:
+                continue
+            name, version = m.group(1), m.group(2)
+            ok = (PYPI_NAME.match(name) and PYPI_EXACT.match(version)) if eco == "PyPI" else \
+                (NPM_NAME.match(name) and NPM_EXACT.match(version))
+            if ok:
+                new.append((eco, name, version.lstrip("v") if eco == "npm" else version))
+            break
+    return new, present
+
+
+def locked_versions(v: Versionless) -> Optional[List[Package]]:
+    """Every version of the named package in the project's lockfile after the install; None
+    when no lockfile applies (another directory, a global install, no lockfile)."""
+    if v.base is None:
+        return None
+    flags = {a.split("=", 1)[0] for a in v.args}
+    if v.eco == "npm":
+        if flags & NPM_LOCATION_POST or (v.prog == "pnpm" and flags & PNPM_LOCATION_FLAGS) or \
+                (v.prog == "yarn" and (flags & YARN_LOCATION_FLAGS or v.sub == "global")):
+            return None
+        files = {"npm": ("npm-shrinkwrap.json", "package-lock.json"), "pnpm": ("pnpm-lock.yaml",),
+                 "yarn": ("yarn.lock",)}.get(v.prog, ())
+        for name in files:
+            text, _ = read_local(v.base, name)
+            if text is None:
+                continue
+            pkgs = (npm_lock_packages(text, True) if v.prog == "npm" else
+                    pnpm_lock_packages(text, True) if v.prog == "pnpm" else yarn_lock_packages(text))
+            return None if pkgs is None else [p for p in pkgs if p[1] == v.name]
+        return None
+    readers = {("uv", "add"): ("uv.lock", lambda t: (uv_lock_packages(t, True) or (None,))[0]),
+               ("poetry", "add"): ("poetry.lock", poetry_lock_packages),
+               ("pipenv", "install"): ("Pipfile.lock", lambda t: (pipfile_lock_packages(t, True) or (None,))[0])}
+    entry = readers.get((v.prog, v.sub))
+    if entry is None or flags & UV_LOCATION_FLAGS or set(v.env) & (UV_LOCATION_ENV | {"PIPENV_PIPFILE"}) or \
+            any(poetry_option(a)[0] == "location" for a in v.args if v.prog == "poetry"):
+        return None
+    text, _ = read_local(v.base, entry[0])
+    pkgs = entry[1](text) if text is not None else None
+    return None if pkgs is None else [p for p in pkgs if canonical(p[1]) == canonical(v.name)]
+
+
+def after_install(command: str, cwd: Optional[str], output: str, event: str) -> Optional[dict]:
+    """After a Bash command ran: the versions its versionless installs put in place, checked."""
+    versionless: List[Versionless] = []
+    checked_before, _, seen = install_targets(command, cwd, versionless)
+    if not seen or not versionless:
+        return None
+    new, present = installed_from_output(output)
+    found: List[Package] = list(new)
+    notes: List[str] = []
+    for v in versionless:
+        mine = [p for p in new + present if p[0] == v.eco and
+                (canonical(p[1]) == canonical(v.name) if v.eco == "PyPI" else p[1] == v.name)]
+        locked = locked_versions(v) or []
+        if not mine and not locked:
+            notes.append(f"{v.name} ({v.eco}): the installed version could not be determined "
+                         "(no lockfile here and no version in the output), not checked")
+        found += mine + locked
+    found = [p for p in dict.fromkeys(found) if p not in set(checked_before)]
+    blocked, high = check(found, notes) if found else ([], [])
+    lines = []
+    if blocked:
+        lines.append("CyberDetails: the install that just ran put in place " + " | ".join(listed(blocked))
+                     + ". It is installed now: replace it with the fixed version (or remove it) before going on, "
+                       "and tell the user.")
+    if high:
+        lines.append("CyberDetails: high-risk versions were installed: " + " | ".join(listed(high))
+                     + ". Tell the user.")
+    if notes:
+        lines.append("CyberDetails could not check everything after the install: " + "; ".join(notes) + ".")
+    if not lines:
+        return None
+    out: dict = {}
+    if blocked and event == "PostToolUse":
+        out["decision"] = "block"  # shown to Claude beside the result; the context then carries the rest
+        out["reason"] = lines.pop(0)
+    if lines:
+        out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": " ".join(lines)}
+    return out
+
+
 def main() -> int:
     try:
         event = json.load(sys.stdin)
@@ -1944,7 +2098,15 @@ def main() -> int:
     if not isinstance(command, str):
         return 0
     cwd = event.get("cwd")
-    result = decide(command, cwd if isinstance(cwd, str) else None)
+    cwd = cwd if isinstance(cwd, str) else None
+    name = event.get("hook_event_name")
+    if name in ("PostToolUse", "PostToolUseFailure"):
+        response = event.get("tool_response")
+        output = event.get("error") if name == "PostToolUseFailure" else \
+            (response.get("stdout") if isinstance(response, dict) else None)
+        result = after_install(command, cwd, output if isinstance(output, str) else "", name)
+    else:
+        result = decide(command, cwd)
     if result is not None:
         json.dump(result, sys.stdout)
     return 0

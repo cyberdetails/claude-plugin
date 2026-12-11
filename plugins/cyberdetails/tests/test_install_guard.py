@@ -1027,6 +1027,114 @@ class LockfileTests(unittest.TestCase):
         self.assertEqual(self.targets("yarn build")[2], False)
 
 
+# Lines as the tools printed them in disposable containers (2026-12-11), trimmed.
+INSTALL_OUTPUT = """Installing collected packages: typing-extensions, propcache, aiohttp
+Successfully installed aiohttp-3.9.1 aiosignal-1.4.0 typing-extensions-4.16.0
+Requirement already satisfied: idna in /v/lib/python3.12/site-packages (3.22)
+ + yarl==1.25.1
+ + six==1.16.0 (from git+https://github.com/benjaminp/six@65486e43)
+  - Installing attrs (26.1.0)
+  - Updating click (8.1.0 -> 8.5.1)
+  - Installing six (1.16.0 65486e4)
+  installed package cowsay 6.1, installed using Python 3.12.16
++ lodash 4.17.20 (4.18.1 is available)
+\u2514\u2500 @babel/core@7.0.0
+\u251c\u2500 ms@2.1.3
+installed left-pad@1.3.0
+\x1b[32m+ chalk 5.3.0\x1b[39m
+Successfully installed not_a_version-x.y
+"""
+
+
+class PostInstallTests(unittest.TestCase):
+    """A versionless install is checked after it ran, at the version it got."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.cwd = self.dir.name
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, name, text):
+        with open(os.path.join(self.cwd, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_output_lines(self):
+        new, present = g.installed_from_output(INSTALL_OUTPUT)
+        self.assertEqual(new, [("PyPI", "aiohttp", "3.9.1"), ("PyPI", "aiosignal", "1.4.0"),
+                               ("PyPI", "typing-extensions", "4.16.0"), ("PyPI", "yarl", "1.25.1"),
+                               ("PyPI", "attrs", "26.1.0"), ("PyPI", "click", "8.5.1"), ("PyPI", "cowsay", "6.1"),
+                               ("npm", "lodash", "4.17.20"), ("npm", "@babel/core", "7.0.0"), ("npm", "ms", "2.1.3"),
+                               ("npm", "left-pad", "1.3.0"), ("npm", "chalk", "5.3.0")])  # git sources are not read
+        self.assertEqual(present, [("PyPI", "idna", "3.22")])
+
+    def test_locked_versions(self):
+        def v(prog, sub, name, args=(), base="cwd", env=None, eco="npm"):
+            return g.Versionless(prog, sub, self.cwd if base == "cwd" else base, list(args), env or {}, eco, name)
+        self.write("package-lock.json", json.dumps(LOCK_V3))
+        self.assertEqual(g.locked_versions(v("npm", "install", "lodash")), [("npm", "lodash", "4.17.20")])
+        for args in (["-g"], ["--global"], ["--prefix", "x"], ["--location=global"]):
+            self.assertIsNone(g.locked_versions(v("npm", "install", "lodash", args)))
+        self.assertIsNone(g.locked_versions(v("npm", "install", "lodash", base=None)))
+        self.write("pnpm-lock.yaml", PNPM_V9)
+        self.assertEqual(g.locked_versions(v("pnpm", "add", "express")), [("npm", "express", "4.18.2")])
+        self.write("yarn.lock", YARN_BERRY)
+        self.assertEqual(g.locked_versions(v("yarn", "add", "lodash")), [("npm", "lodash", "4.17.21")])
+        self.assertIsNone(g.locked_versions(v("yarn", "global", "lodash")))
+        self.write("uv.lock", UV_LOCK)
+        self.assertEqual(g.locked_versions(v("uv", "add", "Flask", eco="PyPI")), [("PyPI", "flask", "3.0.0")])
+        self.assertIsNone(g.locked_versions(v("uv", "add", "flask", ["--project", "x"], eco="PyPI")))
+        self.assertIsNone(g.locked_versions(v("uv", "add", "flask", env={"UV_PROJECT": "x"}, eco="PyPI")))
+        self.write("poetry.lock", POETRY_V2)
+        self.assertEqual(g.locked_versions(v("poetry", "add", "Requests", eco="PyPI")), [("PyPI", "requests", "2.31.0")])
+        self.assertIsNone(g.locked_versions(v("poetry", "add", "requests", ["-C", "x"], eco="PyPI")))
+        self.write("Pipfile.lock", PIPFILE_LOCK)
+        self.assertEqual(g.locked_versions(v("pipenv", "install", "idna", eco="PyPI")), [("PyPI", "idna", "2.7")])
+        self.assertIsNone(g.locked_versions(v("pip", "install", "idna", eco="PyPI")))  # pip has no lockfile
+
+    def test_after_install(self):
+        asked = []
+
+        def fake_check(packages, notes):
+            asked.append(list(packages))
+            return ([g.label(p) + ": known exploited" for p in packages if p[1] in ("aiohttp", "lodash")],
+                    [g.label(p) + ": high risk" for p in packages if p[1] == "idna"])
+
+        out = "Successfully installed aiohttp-3.9.1 idna-3.22 six-1.17.0\n"
+        with mock.patch.object(g, "check", fake_check):
+            r = g.after_install('pip install "aiohttp<3.9.2" six==1.17.0', self.cwd, out, "PostToolUse")
+            self.assertEqual(asked[-1], [("PyPI", "aiohttp", "3.9.1"), ("PyPI", "idna", "3.22")])  # six was checked before
+            self.assertEqual(r["decision"], "block")
+            self.assertIn("aiohttp==3.9.1 (PyPI): known exploited", r["reason"])
+            self.assertIn("It is installed now", r["reason"])
+            self.assertNotIn("aiohttp", r["hookSpecificOutput"]["additionalContext"])  # said once, in the reason
+            self.assertIn("idna==3.22 (PyPI): high risk", r["hookSpecificOutput"]["additionalContext"])
+            r = g.after_install('pip install "aiohttp<3.9.2" && pytest', self.cwd, "Exit code 1\n" + out,
+                                "PostToolUseFailure")
+            self.assertNotIn("decision", r)  # the failure event takes context only
+            self.assertIn("aiohttp==3.9.1", r["hookSpecificOutput"]["additionalContext"])
+            calls = len(asked)
+            for command, output in (("cat log.txt", out), ("pip install six==1.17.0", out),
+                                    ("pip install --upgrade", out)):
+                self.assertIsNone(g.after_install(command, self.cwd, output, "PostToolUse"))
+            self.assertEqual(len(asked), calls)  # nothing was asked: no versionless install
+            # PEP 503: the output's flask-cors is the Flask_Cors that was asked for, so no "not determined" note
+            self.assertIsNone(g.after_install('pip install "Flask_Cors<4"', self.cwd,
+                                              "Successfully installed flask-cors-3.0.10\n", "PostToolUse"))
+            r = g.after_install('pip install "aiohttp<3.9.2"', self.cwd, "", "PostToolUse")
+            self.assertIn("could not be determined", r["hookSpecificOutput"]["additionalContext"])
+            calls = len(asked)
+            r = g.after_install("pip install -q requests", self.cwd, "", "PostToolUse")
+            self.assertIn("requests (PyPI): the installed version could not be determined",
+                          r["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(len(asked), calls)  # nothing to ask about
+            self.write("package-lock.json", json.dumps(LOCK_V3))
+            r = g.after_install("npm install lodash", self.cwd, "added 1 package\n", "PostToolUse")
+            self.assertEqual(asked[-1], [("npm", "lodash", "4.17.20")])
+            self.assertEqual(r["decision"], "block")
+
+
 class BatchTests(unittest.TestCase):
     def test_large_lockfile_is_sent_in_batches_and_capped(self):
         pkgs = [("npm", f"p{i}", "1.0.0") for i in range(1200)]
@@ -1323,6 +1431,40 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual([(x["ecosystem"], x["name"], x["version"]) for x in body["packages"]], want)
                 for name in private + ("secret-project",):
                     self.assertNotIn(name, json.dumps(body))
+
+    def test_versionless_install_says_it_is_checked_after(self):
+        p = self.run_hook({"tool_name": "Bash", "tool_input": {"command": 'pip install "aiohttp<3.9.2"'}})
+        context = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("aiohttp (PyPI): no exact version", context)
+        self.assertIn("checked right after the install, at the version it got", context)
+        self.assertEqual(self.requests, [])
+
+    def test_after_install_sends_only_what_was_installed(self):
+        with tempfile.TemporaryDirectory(prefix="secret-project-") as d:
+            event = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": d,
+                     "tool_input": {"command": 'pip install "aiohttp<3.9.2"'},
+                     "tool_response": {"stdout": "Collecting aiohttp<3.9.2\nSuccessfully installed aiohttp-3.9.1 yarl-1.25.1\n",
+                                       "stderr": "", "interrupted": False, "isImage": False}}
+            p = self.run_hook(event)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("aiohttp==3.9.1", out["reason"])
+        _, _, body = self.requests[0]
+        self.assertEqual(body["packages"], [{"ecosystem": "PyPI", "name": "aiohttp", "version": "3.9.1"},
+                                            {"ecosystem": "PyPI", "name": "yarl", "version": "1.25.1"}])
+        self.assertNotIn("secret-project", json.dumps(body))
+        self.requests.clear()
+        failed = {k: v for k, v in event.items() if k != "tool_response"}  # `pip install x && pytest` failed
+        failed.update(hook_event_name="PostToolUseFailure", error="Exit code 1\nSuccessfully installed aiohttp-3.9.1\n")
+        out = json.loads(self.run_hook(failed).stdout)
+        self.assertNotIn("decision", out)
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PostToolUseFailure")
+        self.assertIn("aiohttp==3.9.1", out["hookSpecificOutput"]["additionalContext"])
+        self.requests.clear()
+        event["tool_input"]["command"] = "cat install.log"  # the same text from another command is not read
+        self.assertEqual(self.run_hook(event).stdout, "")
+        self.assertEqual(self.requests, [])
 
     def test_non_install_and_other_tools_make_no_request(self):
         for event in ({"tool_name": "Bash", "tool_input": {"command": "ls"}},
