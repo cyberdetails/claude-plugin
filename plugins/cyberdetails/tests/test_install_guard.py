@@ -294,6 +294,99 @@ jinja2 = [
 pytest = []
 '''
 META = '\n[metadata]\nlock-version = "2.0"\n'
+# cdgate's TestUvLock fixture (uv 0.9 shape); `trivy fs` v0.76.2 reports the same packages plus the
+# root, the member and the path/git packages, which are not sent.
+UV_LOCK = '''version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[manifest]
+members = ["app", "member"]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "flask" },
+    { name = "member" },
+    { name = "mylib" },
+    { name = "six" },
+]
+
+[package.optional-dependencies]
+server = [
+    { name = "uvicorn", version = "0.29.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "uvicorn", version = "0.30.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
+
+[package.dev-dependencies]
+dev = [{ name = "pytest" }, { name = "plain" }]
+
+[[package]]
+name = "flask"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "werkzeug" }, { name = "ghost" }]
+sdist = { url = "https://files.example/flask-3.0.0.tar.gz", hash = "sha256:00", size = 674000, upload-time = "2023-09-30T14:36:12Z" }
+
+[[package]]
+name = "member"
+version = "1.0.0"
+source = { editable = "packages/member" }
+dependencies = [{ name = "attrs" }]
+
+[[package]]
+name = "attrs"
+version = "23.2.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "mylib"
+version = "0.0.1"
+source = { editable = "libs/mylib" }
+
+[[package]]
+name = "plain"
+version = "0.0.2"
+source = { directory = "libs/plain" }
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "pluggy" }]
+
+[[package]]
+name = "pluggy"
+version = "1.4.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "six"
+version = "1.16.0"
+source = { git = "https://github.com/benjaminp/six?rev=1.16.0#65486e43" }
+
+[[package]]
+name = "uvicorn"
+version = "0.29.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "uvicorn"
+version = "0.30.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "werkzeug"
+version = "3.0.1"
+source = { registry = "https://pypi.org/simple" }
+'''
+UV_ALL = [("PyPI", "flask", "3.0.0"), ("PyPI", "attrs", "23.2.0"), ("PyPI", "pytest", "8.0.0"), ("PyPI", "pluggy", "1.4.0"),
+          ("PyPI", "uvicorn", "0.29.0"), ("PyPI", "uvicorn", "0.30.0"), ("PyPI", "werkzeug", "3.0.1")]
+UV_NOT_SENT = ("PyPI", "uv.lock", "3 package(s) from a path, git or URL source: not sent, not checked")
+UV_RELOCK = ("PyPI", "uv.lock", "without --locked or --frozen, uv sync may update uv.lock first: "
+             "packages added since it was written are not checked")
 
 
 def fallback(text):
@@ -359,10 +452,13 @@ class PoetryReaderTests(unittest.TestCase):
         refused = ['[a]\nb = "1"\n[a]\n', '[[a]]\n[a]\n', 'a = [{x = "1"}]\n[[a]]\n', 'a = {b = "c"}\n[a.d]\n',
                    'a = "1"\na = "2"\n', '"a" = "1"\na = "2"\n', 'a = {b = "1",}\n', 'a = [,]\n', 'a = "x" b = "y"\n',
                    'a = "x"\r', '# \x01\n', 'k = "\\ud800"\n', 'a = truex\n', 'k = "a\x01"\n', "k = 'a\x7f'\n",
-                   'n = 1\n', 'd = """x"""\n', 'a.b = "c"\n', 'a = ' + "[" * 70 + "]" * 70 + "\n"]  # last four: not read
+                   'n = 01\n', 'n = 1__0\n',
+                   'n = 1.5\n', 'n = 0x1F\n', 'n = 1e3\n', 'd = 1979-05-27\n', 't = 07:32:00\n', 'd = """x"""\n',
+                   'a.b = "c"\n', 'a = ' + "[" * 70 + "]" * 70 + "\n"]  # from 1.5 on: valid TOML, not read here
         for text in refused:
             with self.subTest(text=text):
                 self.assertIsNone(fallback(text))
+        self.assertEqual(fallback('n = [1_000, -0, +7]\n'), {"n": [1000, 0, 7]})
         self.assertEqual(fallback('[a.b]\nc = true\n[a]\nd = [\n  "x", # note\n  "y",\n]\n'
                                   '[[e]]\n[[e]]\nf = {g = {h = [\n"i"]}}\n[e.j]\n\'k\' = "\\u00e9\\t"\r\n'),
                          {"a": {"b": {"c": True}, "d": ["x", "y"]},
@@ -420,6 +516,63 @@ class PnpmYarnReaderTests(unittest.TestCase):
     def test_control_characters_are_dropped(self):
         self.assertEqual(g.yarn_lock_packages('# yarn lockfile v1\n\nev\x1bil@^1:\n  version "1.0.0"\n'
                                               'ok@^1:\n  version "1.0.0"\n'), pkgs("ok@1.0.0"))
+
+
+class UvReaderTests(unittest.TestCase):
+    """cdgate's parseUvLock (Trivy's uv parser); Go decoding rules measured against cdgate."""
+
+    def read_both(self, text, include_dev=True):
+        got = [g.uv_lock_packages(text, include_dev)]
+        with mock.patch.object(g, "toml_document", fallback):
+            got.append(g.uv_lock_packages(text, include_dev))
+        return got
+
+    def test_graph_and_own_projects(self):
+        for got in self.read_both(UV_LOCK):
+            self.assertEqual(got, (UV_ALL, 3))  # mylib (editable), plain (directory), six (git)
+        prod = [p for p in UV_ALL if p[1] not in ("pytest", "pluggy")]
+        for got in self.read_both(UV_LOCK, include_dev=False):
+            self.assertEqual(got, (prod, 2))    # plain is reachable only from a dev group
+
+    def test_go_decoding_rules(self):
+        r = 'source = { registry = "r" }\n'
+        x = '[[package]]\nname = "x"\nversion = "1.0"\n' + r
+        app = '[[package]]\nname = "app"\nversion = "0"\nsource = { virtual = "." }\ndependencies = [{ name = "x" }]\n'
+        cases = {
+            x: ([("PyPI", "x", "1.0")], 0),
+            app + '[[package]]\nName = "x"\nVersion = "1.0"\n' + r: ([("PyPI", "x", "1.0")], 0),       # EqualFold
+            '[[package]]\nname = "app"\nversion = "0"\nSource = { Virtual = "." }\n' + x: ([("PyPI", "x", "1.0")], 0),
+            '[manifest]\nmembers = ["x"]\n' + x: ([], 0),                  # a member is never sent
+            '[manifest]\nMembers = ["x"]\n' + x: ([], 0),
+            x + 'optional-dependencies = "y"\n': ([("PyPI", "x", "1.0")], 0),   # not a table: left empty
+            x + 'dev-dependencies = "y"\n': ([("PyPI", "x", "1.0")], 0),
+            '[[package]]\nname = "x"\nversion = "1.0"\nsource = { registry = 1 }\n': ([], 1),
+            app + '[[package]]\nname = "x"\nversion = "1.0"\nsource = { url = "https://x/x.whl" }\n': ([], 1),
+            x + 'dependencies = "y"\n': None,                               # every other mismatch fails the file
+            x + 'dependencies = ["y"]\n': None,
+            x + 'dependencies = [{ name = 1 }]\n': None,
+            x + 'optional-dependencies = { g = "y" }\n': None,
+            x + 'dev-dependencies = { g = [1] }\n': None,
+            'manifest = "m"\n' + x: None,
+            '[manifest]\nmembers = "x"\n' + x: None,
+            '[[package]]\nname = "x"\nversion = 1\n' + r: None,
+            '[[package]]\nname = "x"\nversion = "1"\nsource = "registry+https://pypi.org/simple"\n': None,
+            '[[package]]\nname = "x"\nversion = "1"\nsource = { virtual = 1 }\n': None,
+            x + 'Source = { virtual = "." }\n': None,                       # two keys, one field
+            app + '[[package]]\nname = "b"\nversion = "1"\nsource = { editable = "." }\n': None,  # two roots
+        }
+        for body, want in cases.items():
+            for got in self.read_both("version = 1\n" + body):
+                with self.subTest(body=body):
+                    self.assertEqual(got, want)
+        # A workspace whose root is not a package: the members are where the graph starts.
+        ws = '[manifest]\nmembers = ["m"]\n[[package]]\nname = "m"\nversion = "1.0"\n' + r + 'dependencies = [{ name = "x" }]\n' + x
+        for got in self.read_both("version = 1\n" + ws, include_dev=False):
+            self.assertEqual(got, ([("PyPI", "x", "1.0")], 0))
+        # Joined by name, the last package of a name winning (Trivy's map): x@1.0's edge to y is lost.
+        dup = app + x + 'dependencies = [{ name = "y" }]\n' + x.replace("1.0", "2.0") + x.replace('"x"', '"y"')
+        for got in self.read_both("version = 1\n" + dup, include_dev=False):
+            self.assertEqual(got, ([("PyPI", "x", "1.0"), ("PyPI", "x", "2.0")], 0))
 
 
 class LockfileTests(unittest.TestCase):
@@ -588,15 +741,63 @@ class LockfileTests(unittest.TestCase):
                 found, skipped, seen = self.targets(command)
                 self.assertTrue(seen)
                 self.assertEqual((found, skipped), ([], [want]))
-        self.write("poetry.lock", 'n = 1\n[metadata]\n')
+        self.write("poetry.lock", 'n = 1.5\n[metadata]\n')
         self.assertEqual(self.targets("poetry install")[1], [] if sys.version_info >= (3, 11) else
                          [("PyPI", "poetry.lock", "not a lockfile poetry writes, or TOML this hook does not read")])
         self.write("poetry.lock", "[[package]]\nname = 'a'\n")
         self.assertEqual(self.targets("poetry install")[1],
                          [("PyPI", "poetry.lock", "not a lockfile poetry writes, or TOML this hook does not read")])
 
+    def test_uv_sync_reads_the_lockfile(self):
+        self.write("uv.lock", UV_LOCK)
+        for command in ("uv sync --locked", "uv sync --frozen --all-extras", "uv --quiet sync --locked",
+                        "uv -n sync --frozen --group docs", "uv sync --locked --no-install-project",
+                        "UV_FROZEN=1 uv sync", "export UV_LOCKED=true; uv sync"):
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), (UV_ALL, [UV_NOT_SENT]))
+        for command in ("uv sync", "uv --cache-dir /tmp/c sync", "UV_FROZEN=0 uv sync"):
+            with self.subTest(command=command):
+                self.assertEqual(self.targets(command)[:2], (UV_ALL, [UV_NOT_SENT, UV_RELOCK]))
+        with mock.patch.dict(os.environ, {"UV_FROZEN": "1"}):
+            self.assertEqual(self.targets("uv sync")[1], [UV_NOT_SENT])
+        self.assertEqual(self.targets("uv --directory sub add requests==2.19.0")[0], [("PyPI", "requests", "2.19.0")])
+
+    def test_uv_lockfile_problems_are_reported(self):
+        where = ("PyPI", "uv.lock", "not read: another project directory is named")
+        part = ("PyPI", "uv.lock", "not read: this install leaves part of the lockfile out")
+        upgrade = ("PyPI", "uv.lock", "not read: --upgrade resolves new versions before installing, not checked")
+        cases = {"uv sync": ("PyPI", "uv.lock", "no uv.lock: versions are chosen at install time, not checked"),
+                 "cd sub && uv sync": ("PyPI", "uv.lock", "not read: the command changes directory first"),
+                 "uv sync --directory sub": where, "uv --project=sub sync": where, "UV_PROJECT=sub uv sync": where,
+                 "export UV_WORKING_DIRECTORY=sub && uv sync": where,
+                 "uv sync --no-dev": part, "uv sync --only-group lint": part, "uv sync --package app": part,
+                 "UV_NO_DEV=1 uv sync": part,
+                 "uv sync -U": upgrade, "uv sync -qU": upgrade, "uv sync --upgrade-package=x": upgrade,
+                 "uv sync -Px": upgrade,
+                 "uv sync --script s.py": ("PyPI", "uv.lock", "not read: --script syncs a script's dependencies, not uv.lock")}
+        for command, want in cases.items():
+            with self.subTest(command=command):
+                found, skipped, seen = self.targets(command)
+                self.assertTrue(seen)
+                self.assertEqual((found, skipped), ([], [want]))
+        with mock.patch.dict(os.environ, {"UV_PROJECT": "/elsewhere"}):
+            self.assertEqual(self.targets("uv sync")[1], [where])
+        self.write("uv.lock", "version = 1\n[[package]]\nname = 'a'\nversion = 1\n")
+        self.assertEqual(self.targets("uv sync --locked")[1],
+                         [("PyPI", "uv.lock", "not a lockfile uv writes, or TOML this hook does not read")])
+        # `-p 3.12` is a value, not -P; `uv --directory sub pip install -r` does not read ./requirements.txt
+        self.write("uv.lock", UV_LOCK)
+        self.assertEqual(self.targets("uv sync -p3.12 --locked")[0], UV_ALL)
+        self.assertEqual(self.targets("uv sync -ihttps://U.example/simple --locked")[0], UV_ALL)
+        self.write("requirements.txt", "requests==2.19.0\n")
+        self.assertEqual(self.targets("uv --directory sub pip install -r requirements.txt")[:2],
+                         ([], [("PyPI", "requirements.txt", "not read: the command changes directory first")]))
+        self.assertEqual(self.targets("uv pip install -r requirements.txt")[0], [("PyPI", "requests", "2.19.0")])
+
     def test_other_lockfile_installs_are_reported_not_silent(self):
-        for command, lockfile in (("bun install", "bun.lock"), ("uv sync", "uv.lock"),
+        for command, lockfile in (("bun install", "bun.lock"),
                                   ("pipenv sync", "Pipfile.lock"), ("composer install", "composer.lock"),
                                   ("bundle install", "Gemfile.lock")):
             with self.subTest(command=command):
@@ -870,6 +1071,19 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual([(x["ecosystem"], x["name"], x["version"]) for x in body["packages"]], POETRY_V2_ALL)
         self.assertTrue(all(set(x) == {"ecosystem", "name", "version"} for x in body["packages"]))
         self.assertNotIn("secret-project", json.dumps(body))
+
+    def test_uv_lockfile_sends_only_package_identity(self):
+        with tempfile.TemporaryDirectory(prefix="secret-project-") as d:
+            with open(os.path.join(d, "uv.lock"), "w") as f:
+                f.write(UV_LOCK)
+            p = self.run_hook({"tool_name": "Bash", "cwd": d, "tool_input": {"command": "uv sync --locked"}})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        _, _, body = self.requests[0]
+        self.assertEqual([(x["ecosystem"], x["name"], x["version"]) for x in body["packages"]], UV_ALL)
+        self.assertTrue(all(set(x) == {"ecosystem", "name", "version"} for x in body["packages"]))
+        for private in ("secret-project", "mylib", "plain", "six", "member", "app"):
+            self.assertNotIn(private, json.dumps(body))
 
     def test_non_install_and_other_tools_make_no_request(self):
         for event in ({"tool_name": "Bash", "tool_input": {"command": "ls"}},

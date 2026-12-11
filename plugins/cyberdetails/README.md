@@ -37,15 +37,24 @@ Installs from a file are read on your machine with the same rules as cdgate:
 - `poetry install` / `poetry sync`: `poetry.lock` (lock format 1.1, 2.0 and
   2.1). Every package in the file is checked, including development and
   optional groups and extras.
+- `uv sync`: `uv.lock`. Every package from a package index is checked,
+  development groups and extras included. The project itself, workspace
+  members and packages from a path, git or URL source are not sent (their
+  names can be private); Claude is told how many there are. Without
+  `--locked` or `--frozen`, uv may update the lockfile before installing, so
+  Claude is told that packages added since it was written are not checked.
+  `--upgrade`, `--script`, `--no-dev`, `--only-group`, `--package` and
+  `UV_PROJECT` / `UV_NO_DEV` are reported as not read.
 - Optional dependencies are always included. A lockfile is not read, and Claude
   is told so, when the command changes directory first, names another
   directory or a filter (`-C`, `--filter`, `--cwd`, `poetry --directory`,
-  `--project`), or installs only part of the file (`pnpm install --dev`,
+  `--project`, `uv --directory`), or installs only part of the file (`pnpm install --dev`,
   `yarn install --production`, `poetry install --without`/`--only`).
-- On Python 3.9 and 3.10, which have no TOML reader, `poetry.lock` is read
-  with a small reader for the TOML poetry writes; a file using other TOML
-  (numbers, multi-line strings, dotted keys) is reported as not read.
-- `bun install`, `uv sync`, `pipenv sync`, `composer install`,
+- On Python 3.9 and 3.10, which have no TOML reader, `poetry.lock` and
+  `uv.lock` are read with a small reader for the TOML they write; a file using
+  other TOML (floats, dates, multi-line strings, dotted keys) is reported as
+  not read.
+- `bun install`, `pipenv sync`, `composer install`,
   `bundle install`: not read yet; Claude is told the lockfile was not checked.
 
 Up to 1,000 packages per command are checked, in requests of 500. Only exact

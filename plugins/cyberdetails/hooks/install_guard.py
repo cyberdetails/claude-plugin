@@ -7,8 +7,8 @@ Before Claude runs a package install that names an exact version
 API whether that version has a known vulnerability. Installs from a file are
 read locally: `pip install -r <file>` (pinned lines), `npm install` /
 `npm ci` without package arguments (package-lock.json or npm-shrinkwrap.json),
-`pnpm install` (pnpm-lock.yaml), `yarn` / `yarn install` (yarn.lock) and
-`poetry install` / `poetry sync` (poetry.lock).
+`pnpm install` (pnpm-lock.yaml), `yarn` / `yarn install` (yarn.lock),
+`poetry install` / `poetry sync` (poetry.lock) and `uv sync` (uv.lock).
 Only ecosystem, package name and version leave the machine: never the command,
 a path, file contents or the environment.
 
@@ -39,7 +39,7 @@ import urllib.request
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_API = "https://cyberdetails.org"
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
@@ -85,7 +85,7 @@ CHDIR = {"cd", "pushd", "popd"}
 # Installs from a lockfile this hook does not read: reported, never silent.
 LOCKFILE_INSTALLS = {
     ("bun", "install"): "bun.lock", ("bun", "i"): "bun.lock",
-    ("uv", "sync"): "uv.lock", ("pipenv", "install"): "Pipfile.lock", ("pipenv", "sync"): "Pipfile.lock",
+    ("pipenv", "install"): "Pipfile.lock", ("pipenv", "sync"): "Pipfile.lock",
     ("composer", "install"): "composer.lock", ("bundle", "install"): "Gemfile.lock",
     ("bundle", ""): "Gemfile.lock",
 }
@@ -112,6 +112,16 @@ POETRY_LONG_OPTIONS = {"with", "sync", "no-root", "no-directory", "dry-run", "ex
                        "no-interaction", "no-plugins", "no-cache", "verbose"}
 POETRY_LOCATION = ("directory", "project")
 POETRY_PART = ("without", "only", "only-root", "no-dev")  # no-dev: poetry 1.x
+TOML_INT = re.compile(r"[+-]?(?:0|[1-9](?:_?[0-9])*)")
+# uv (clap): no abbreviations; global options may stand before the subcommand. Measured with uv 0.9.9.
+UV_SUBCOMMANDS = {"run", "init", "add", "remove", "version", "sync", "lock", "export", "tree", "format", "tool",
+                  "python", "pip", "venv", "build", "publish", "cache", "self", "auth", "help"}
+UV_LOCATION_FLAGS = {"--directory", "--project"}
+UV_LOCATION_ENV = {"UV_PROJECT", "UV_WORKING_DIRECTORY"}
+UV_PART_FLAGS = {"--no-dev", "--only-dev", "--no-group", "--no-default-groups", "--only-group", "--package",
+                 "--no-install-package", "--no-extra"}
+UV_PART_ENV = {"UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS"}
+UV_SHORT_VALUE = "pifCP"  # short options of `uv sync` that take a value (-P is --upgrade-package)
 
 # Server text that is echoed back to Claude or the user.
 CVE_ID = re.compile(r"^CVE-\d{4}-\d{4,}$")
@@ -729,10 +739,11 @@ class TomlError(ValueError):
 
 
 class TomlReader:
-    """The part of TOML 1.0 that poetry writes: tables, arrays of tables, single-line strings,
-    booleans, arrays and inline tables, with TOML's rules on redefinition. Anything else
-    (numbers, dates, multi-line strings, dotted keys) raises TomlError: the file is then
-    reported as not read. Used only where tomllib is missing (Python 3.9, 3.10)."""
+    """The part of TOML 1.0 that poetry and uv write: tables, arrays of tables, single-line
+    strings, decimal integers, booleans, arrays and inline tables, with TOML's rules on
+    redefinition. Anything else (floats, dates, other integer bases, multi-line strings, dotted
+    keys) raises TomlError: the file is then reported as not read. Used only where tomllib is
+    missing (Python 3.9, 3.10)."""
 
     def __init__(self, text: str) -> None:
         self.s, self.i = text, 0
@@ -877,7 +888,11 @@ class TomlReader:
             if self.s.startswith(word, self.i):
                 self.i += len(word)
                 return v
-        self.fail()
+        m = TOML_INT.match(self.s, self.i)  # what follows is checked by the caller: `1.5`, `1e3`,
+        if m is None:                        # `0x1`, `01` and dates fail there
+            self.fail()
+        self.i = m.end()
+        return int(m.group().replace("_", ""))
 
     def basic_string(self) -> str:
         if self.s.startswith('"""', self.i):
@@ -1026,6 +1041,86 @@ def poetry_lock_packages(text: str) -> Optional[List[Package]]:
     return out
 
 
+def uv_deps(value: object) -> Optional[List[str]]:
+    """A `[{name = ...}]` list as Go decodes it into Trivy's Dependencies; None = decode error."""
+    if not isinstance(value, list):
+        return None
+    names: List[str] = []
+    for entry in value:
+        f = go_struct(entry, ("name",)) if isinstance(entry, dict) else None
+        if f is None or not isinstance(f.get("name", ""), str):
+            return None
+        names.append(f.get("name", ""))
+    return names
+
+
+def uv_lock_packages(text: str, include_dev: bool) -> Optional[Tuple[List[Package], int]]:
+    """uv.lock -> (packages, packages from a path, git or URL source), as cdgate's parseUvLock
+    reads it (Trivy's uv parser). The root package, workspace members and packages from a path,
+    git or URL source are not returned: their names can be private projects. None = not read."""
+    doc = toml_document(text)
+    top = None if doc is None else go_struct(doc, ("manifest", "package"))
+    if top is None or not isinstance(top.get("manifest", {}), dict):
+        return None
+    manifest = go_struct(top.get("manifest", {}), ("members",))
+    members_list = None if manifest is None else manifest.get("members", [])
+    entries = top.get("package", [])
+    if not isinstance(members_list, list) or not all(isinstance(m, str) for m in members_list) or \
+            not isinstance(entries, list):
+        return None
+    pkgs = []
+    for entry in entries:
+        f = go_struct(entry, ("name", "version", "source", "dependencies", "dev-dependencies",
+                              "optional-dependencies")) if isinstance(entry, dict) else None
+        if f is None or not isinstance(f.get("name", ""), str) or not isinstance(f.get("version", ""), str) \
+                or not isinstance(f.get("source", {}), dict):
+            return None
+        src = go_struct(f.get("source", {}), ("editable", "virtual"))
+        deps = uv_deps(f.get("dependencies", []))
+        if src is None or any(not isinstance(v, str) for v in src.values()) or deps is None:
+            return None
+        groups = []  # a map field that is not a table is left empty by Go, without an error
+        for field in ("optional-dependencies", "dev-dependencies"):
+            value = f.get(field, {})
+            for g in (value.values() if isinstance(value, dict) else []):
+                names = uv_deps(g)
+                if names is None:
+                    return None
+                if field == "optional-dependencies":
+                    groups.extend(names)
+        registry = isinstance(f.get("source", {}).get("registry"), str)
+        pkgs.append((f.get("name", ""), f.get("version", ""), src, deps + groups, registry))
+    root, members = "", set()
+    for name, _, src, _, _ in pkgs:
+        if src.get("editable") == "." or src.get("virtual") == ".":
+            if root:
+                return None  # Trivy: "uv lockfile must contain 1 root package"
+            root = name
+        elif name in members_list:
+            members.add(name)
+    by_name = {p[0]: p for p in pkgs}  # the last package of a name wins, as in Trivy's map
+    prod: set = set()
+    todo = ([root] if root else []) + sorted(members)
+    while todo:
+        name = todo.pop()
+        if name in prod or name not in by_name:
+            continue
+        prod.add(name)
+        todo.extend(by_name[name][3])
+    out: List[Package] = []
+    outside = 0
+    for name, version, _, _, registry in pkgs:
+        if name not in prod and not include_dev:
+            continue
+        if name == root or name in members or not registry:
+            outside += name != root and name not in members
+            continue
+        n, v = clean(name, 214), clean(version, 100)
+        if n and v:
+            out.append(("PyPI", n, v))
+    return out, outside
+
+
 def from_requirements(base: Optional[str], files: List[str], found: List[Package],
                       skipped: List[Unchecked]) -> None:
     for name in files:
@@ -1158,6 +1253,63 @@ def from_poetry_lock(base: Optional[str], args: List[str], found: List[Package],
     found.extend(pkgs)
 
 
+def env_true(value: Optional[str]) -> bool:
+    return value is not None and value.strip().lower() in ("1", "true")
+
+
+def from_uv_lock(base: Optional[str], args: List[str], env: Dict[str, str], found: List[Package],
+                 skipped: List[Unchecked]) -> None:
+    """`uv sync` installs uv.lock. Every package is checked, dev groups and extras included."""
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+    shorts: set = set()
+    for a in args:
+        if a.startswith("-") and not a.startswith("--"):
+            for c in a[1:]:
+                shorts.add(c)
+                if c in UV_SHORT_VALUE:
+                    break  # the rest of the token is the value
+    if base is None:
+        why = "not read: the command changes directory first"
+    elif flags & UV_LOCATION_FLAGS or set(env) & UV_LOCATION_ENV:
+        why = "not read: another project directory is named"
+    elif "--script" in flags:
+        why = "not read: --script syncs a script's dependencies, not uv.lock"
+    elif flags & {"--upgrade", "--upgrade-package"} or shorts & {"U", "P"}:
+        why = "not read: --upgrade resolves new versions before installing, not checked"
+    elif flags & UV_PART_FLAGS or set(env) & UV_PART_ENV:
+        why = "not read: this install leaves part of the lockfile out"
+    else:
+        why = ""
+    if why:
+        skipped.append(("PyPI", "uv.lock", why))
+        return
+    text, why = read_local(base, "uv.lock")
+    if text is None:
+        skipped.append(("PyPI", "uv.lock", "no uv.lock: versions are chosen at install time, not checked"
+                        if why == "file not found, not read" else why))
+        return
+    result = uv_lock_packages(text, include_dev=True)
+    if result is None:
+        skipped.append(("PyPI", "uv.lock", "not a lockfile uv writes, or TOML this hook does not read"))
+        return
+    pkgs, outside = result
+    found.extend(pkgs)
+    if outside:
+        skipped.append(("PyPI", "uv.lock", f"{outside} package(s) from a path, git or URL source: not sent, not checked"))
+    if not (flags & {"--locked", "--frozen"} or env_true(env.get("UV_LOCKED")) or env_true(env.get("UV_FROZEN"))):
+        skipped.append(("PyPI", "uv.lock", "without --locked or --frozen, uv sync may update uv.lock first: "
+                        "packages added since it was written are not checked"))
+
+
+def uv_hoist(rest: List[str]) -> Tuple[List[str], List[str]]:
+    """`uv --directory x pip install a` -> (["pip", "install", "a"], ["--directory", "x"]):
+    the global options before the first uv subcommand are taken out."""
+    for i, tok in enumerate(rest):
+        if tok in UV_SUBCOMMANDS:
+            return rest[i:], rest[:i]
+    return rest, []
+
+
 def hoist_subcommand(rest: List[str], poetry: bool = False) -> List[str]:
     """`pnpm -C dir install x` -> `install -C dir x`: global flags move after the subcommand."""
     lead: List[str] = []
@@ -1182,10 +1334,16 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
     if commands is None:
         return found, [("", "the command", "could not be parsed")], True
     seen = False
+    shell_vars: Dict[str, str] = {}  # set earlier in this command line (`export UV_PROJECT=x; ...`)
     for raw in commands:
         tokens = strip_prefixes(raw)
-        if not tokens:
+        assigned = dict(t.split("=", 1) for t in raw[:len(raw) - len(tokens)] if ASSIGNMENT.match(t))
+        if not tokens or tokens[0] == "export":
+            shell_vars.update(assigned)
+            shell_vars.update(t.split("=", 1) for t in tokens[1:] if ASSIGNMENT.match(t))
             continue
+        env = {k: v for k, v in os.environ.items() if k.startswith("UV_")}
+        env.update((k, v) for k, v in {**shell_vars, **assigned}.items() if k.startswith("UV_"))
         prog = os.path.basename(tokens[0])
         rest = tokens[1:]
         if prog in CHDIR:
@@ -1193,6 +1351,13 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
             continue
         if re.fullmatch(r"python[0-9.]*", prog) and rest[:2] == ["-m", "pip"]:
             prog, rest = "pip", rest[2:]
+        uv_dir = False
+        if prog == "uv":
+            rest, lead = uv_hoist(rest)
+            uv_dir = any(t.split("=", 1)[0] in UV_LOCATION_FLAGS for t in lead + rest) or \
+                bool(set(env) & UV_LOCATION_ENV)
+            if rest[:1] == ["sync"]:
+                rest = rest + lead  # the location check reads them
         if prog == "uv" and rest[:1] == ["pip"]:
             prog, rest = "pip", rest[1:]
         if prog in ("pnpm", "yarn", "poetry"):
@@ -1209,6 +1374,9 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
         elif prog == "poetry" and sub in ("install", "sync"):
             seen = True
             from_poetry_lock(base, args, found, skipped)
+        elif prog == "uv" and sub == "sync":
+            seen = True
+            from_uv_lock(base, args, env, found, skipped)
         elif (prog, sub) in LOCKFILE_INSTALLS and not (prog == "bun" and package_args(args)):
             seen = True
             lockfile = LOCKFILE_INSTALLS[(prog, sub)]
@@ -1223,7 +1391,7 @@ def install_targets(command: str, cwd: Optional[str] = None) -> Tuple[List[Packa
             seen = True
             req_files: List[str] = []
             pypi_specs(args, found, skipped, req_files)
-            from_requirements(base, req_files, found, skipped)
+            from_requirements(None if uv_dir else base, req_files, found, skipped)  # uv --directory
         elif (prog in ("uv", "poetry") and sub == "add") or (prog == "pipx" and sub == "install"):
             seen = True
             pypi_specs(args, found, skipped)
