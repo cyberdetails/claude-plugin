@@ -1135,6 +1135,71 @@ class PostInstallTests(unittest.TestCase):
             self.assertEqual(r["decision"], "block")
 
 
+class RateLimitTests(unittest.TestCase):
+    """HTTP 429 from the API: Claude is told why, for how long, and how to get a key."""
+
+    def serve(self, retry_after):
+        test = self
+        self.requests = []
+
+        class Stub(BaseHTTPRequestHandler):
+            def do_POST(self):
+                test.requests.append(dict(self.headers))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                data = b'{"detail": "hourly package query limit reached"}'
+                self.send_response(429)
+                if retry_after is not None:
+                    self.send_header("Retry-After", retry_after)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Stub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def context(self, url, packages, key=None):
+        env = {"CD_API_URL": url, **({"CD_API_KEY": key} if key else {})}
+        with mock.patch.dict(os.environ, env, clear=False):
+            if not key:
+                os.environ.pop("CD_API_KEY", None)
+            notes = []
+            blocked, high = g.check(packages, notes)
+        self.assertEqual((blocked, high), ([], []))
+        return notes
+
+    def test_anonymous_limit(self):
+        url = self.serve("2101")  # rounded up: 35 min 1 s -> about 36 minutes
+        pkgs = [("npm", f"p{i}", "1.0.0") for i in range(700)]  # two batches
+        notes = self.context(url, pkgs)
+        self.assertEqual(len(self.requests), 1)  # the second batch is not sent: it would be refused too
+        self.assertIn("p0@1.0.0 (npm): not checked, the hourly check limit for this IP address was reached", notes)
+        advice = [n for n in notes if n.startswith("CyberDetails: the anonymous hourly limit")]
+        self.assertEqual(len(advice), 1)
+        self.assertIn("about 36 minutes", advice[0])
+        self.assertIn("write to contact@cyberdetails.org", advice[0])
+        self.assertIn("CD_API_KEY", advice[0])
+
+    def test_key_limit_and_odd_retry_after(self):
+        notes = self.context(self.serve("60"), [("npm", "a", "1.0.0")], key="CD-testkeynotreal123")
+        self.assertIn("a@1.0.0 (npm): not checked, the hourly limit of this API key was reached", notes)
+        self.assertTrue(any("API key in CD_API_KEY was reached" in n and "about 1 minute." in n for n in notes))
+        self.assertFalse(any("contact@" in n for n in notes))
+        self.assertFalse(any("CD-testkeynotreal123" in n for n in notes))
+        for value in (None, "Wed, 21 Oct 2026 07:28:00 GMT", "-5", "99999999"):
+            with self.subTest(retry_after=value):
+                notes = self.context(self.serve(value), [("npm", "a", "1.0.0")])
+                advice = [n for n in notes if "anonymous hourly limit" in n]
+                self.assertEqual(len(advice), 1)
+                self.assertNotIn("minute", advice[0])
+
+
 class BatchTests(unittest.TestCase):
     def test_large_lockfile_is_sent_in_batches_and_capped(self):
         pkgs = [("npm", f"p{i}", "1.0.0") for i in range(1200)]

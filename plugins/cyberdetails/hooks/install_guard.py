@@ -44,8 +44,9 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 DEFAULT_API = "https://cyberdetails.org"
+CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
 DEADLINE_SECONDS = 12            # hooks.json gives the hook 15 s; all requests together stay under it
@@ -1757,7 +1758,30 @@ def install_targets(command: str, cwd: Optional[str] = None,
 # ---------------------------------------------------------------- API
 
 class CheckError(Exception):
-    """The check did not run; the message is safe to show (no key, no input)."""
+    """The check did not run; the message is safe to show (no key, no input). `advice`, when
+    set, is one sentence for Claude on what to do about it (said once per command)."""
+
+    def __init__(self, message: str, advice: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.advice = advice
+
+
+def limit_error(exc: urllib.error.HTTPError, keyed: bool) -> CheckError:
+    """HTTP 429: the hourly limit. The API's Retry-After says when the next slot frees."""
+    wait = str(exc.headers.get("Retry-After") or "").strip() if exc.headers is not None else ""
+    when = ""
+    if wait.isascii() and wait.isdigit() and len(wait) <= 6:
+        minutes = max(1, -(-int(wait) // 60))
+        when = f" The next check is possible in about {minutes} minute{'s' if minutes != 1 else ''}."
+    if keyed:
+        return CheckError("the hourly limit of this API key was reached",
+                          "CyberDetails: the hourly limit of the API key in CD_API_KEY was reached, so installs "
+                          "are not checked until it frees up." + when + " Tell the user.")
+    return CheckError("the hourly check limit for this IP address was reached",
+                      "CyberDetails: the anonymous hourly limit for this IP address was reached, so installs are "
+                      "not checked until it frees up." + when + f" A free API key has its own, higher limit: "
+                      f"write to {CONTACT} to ask for one, then set it as the CD_API_KEY environment variable. "
+                      "Tell the user.")
 
 
 def api_base() -> str:
@@ -1791,11 +1815,14 @@ def headers() -> Dict[str, str]:
 def query(base: str, packages: List[Package], timeout: float = TIMEOUT_SECONDS) -> dict:
     body = json.dumps({"packages": [{"ecosystem": e, "name": n, "version": v} for e, n, v in packages],
                        "block_at": "known_exploited", "block_unknown": False}).encode("utf-8")
-    req = urllib.request.Request(base + QUERY_PATH, data=body, method="POST", headers=headers())
+    h = headers()
+    req = urllib.request.Request(base + QUERY_PATH, data=body, method="POST", headers=h)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise limit_error(exc, "CD-API-KEY" in h) from None
         raise CheckError(f"the CyberDetails API answered HTTP {exc.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise CheckError("the CyberDetails API could not be reached") from None
@@ -1884,6 +1911,7 @@ def check(packages: List[Package], notes: List[str]) -> Tuple[List[str], List[st
     if packages:
         rows: Dict[Tuple[object, object], dict] = {}
         failed: List[Package] = []
+        advice: Optional[str] = None
         started = time.monotonic()
         base = DEFAULT_API
         for i in range(0, len(packages), BATCH):
@@ -1895,8 +1923,11 @@ def check(packages: List[Package], notes: List[str]) -> Tuple[List[str], List[st
                 base = api_base()
                 data = query(base, chunk, min(TIMEOUT_SECONDS, left))
             except CheckError as exc:
+                reason, advice = str(exc), exc.advice or advice
+                if exc.advice:  # the hourly limit: the next batches would be refused too
+                    failed += packages[i:]
+                    break
                 failed += chunk
-                reason = str(exc)
                 continue
             for r in data["packages"]:
                 if isinstance(r, dict):
@@ -1918,6 +1949,8 @@ def check(packages: List[Package], notes: List[str]) -> Tuple[List[str], List[st
             elif row.get("status") in ("unverified", "not_checked"):
                 unchecked.append(f"{label(pkg)}: the version could not be compared, not verified")
         notes += listed(unchecked)
+        if advice:
+            notes.append(advice)
     return blocked, high
 
 

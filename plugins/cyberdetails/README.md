@@ -116,8 +116,10 @@ was not checked, so a missing check is never reported as a clean one.
 
 - Python 3.9 or newer (`python3`). No packages to install.
 - `CD_API_KEY` (optional): a free key gives a higher hourly limit than the
-  anonymous 60 checks per hour (ask at contact@cyberdetails.org). The key is
-  never printed.
+  anonymous 100 checks per hour per IP address (ask by e-mail at
+  contact@cyberdetails.org). The key is never printed. When the hourly limit is
+  reached, installs run unchecked and Claude is told so, how long until the next
+  check, and how to get a key.
 - `CD_API_URL` (optional, for development): another API base URL. HTTPS only,
   plain HTTP only to localhost.
 
