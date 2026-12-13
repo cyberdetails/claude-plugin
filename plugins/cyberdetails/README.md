@@ -1,8 +1,8 @@
 # CyberDetails plugin for Claude Code
 
 Stops Claude from installing a package version with a known-exploited
-vulnerability, and gives Claude the public CyberDetails vulnerability database
-as an MCP connector.
+vulnerability, checks the project's existing dependencies on request, and gives
+Claude the public CyberDetails vulnerability database as an MCP connector.
 
 ## What it does
 
@@ -20,13 +20,17 @@ about to install, whether named on the command line or read from a file:
 
 Recognised installs: `npm`/`pnpm`/`bun install|add`, `yarn add`, `pip install`
 (also `python -m pip`, `uv pip`), `uv add`, `poetry add`, `pipx install`,
-`go get|install`, `cargo add|install`, `gem install`, `composer require`, and
-packages run without installing: `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`,
-`bunx`, `bun x`, `uvx`, `uv tool run|install`, `pipx run`.
+`go get|install`, `cargo add|install`, `gem install`, `composer require`,
+`uv run --with`, and packages run without installing: `npx`, `npm exec`,
+`pnpm dlx`, `yarn dlx`, `bunx`, `bun x`, `uvx`, `uv tool run|install`,
+`pipx run`. `composer update` and `bundle update` are checked right after they
+run (see below).
 Installs from a file are read on your machine with the same rules as cdgate:
 
-- `pip install -r requirements.txt`: every pinned line (`name==1.2.3`). Lines
-  without an exact version and nested `-r` files are reported as not checked.
+- `pip install -r requirements.txt` and `uv pip sync requirements.txt`: every
+  pinned line (`name==1.2.3`). Lines without an exact version are checked after
+  the install, at the versions it printed; nested `-r` files and other source
+  files (`pyproject.toml`, `setup.py`) are reported as not checked.
 - `npm install` / `npm ci` without a package name: `npm-shrinkwrap.json` or
   `package-lock.json` (v1-v3), development dependencies included unless
   `--omit=dev` or `--production` is given.
@@ -66,7 +70,12 @@ Installs from a file are read on your machine with the same rules as cdgate:
   `--gemfile`, `BUNDLE_GEMFILE`), `--skip-lock`, `--categories`, `--without` and
   a directory without the manifest (these tools look in parent directories)
   are reported as not read.
-- `bun install`: not read yet; Claude is told the lockfile was not checked.
+- `bun install`: `bun.lock`, development dependencies included unless
+  `-p` / `--production` / `--omit=dev`; nested copies and aliases are read as
+  the packages they are. Workspace members and `file:`, `link:`, git and
+  tarball packages are not sent. Without `--frozen-lockfile` Claude is told bun
+  may update the lockfile first; `--cwd`, `-g` and `--filter` are reported as not
+  read, and so is the binary `bun.lockb`.
 
 Up to 1,000 packages per command are checked, in requests of 500. Before the
 install, only exact versions are checked (`lodash@4.17.20`, `requests==2.19.0`,
@@ -80,19 +89,30 @@ registry first could send the name of a private package there.
 checked:
 
 - `npm` from `package-lock.json`, `pnpm` from `pnpm-lock.yaml` and its output,
-  `yarn` from `yarn.lock` and its output, `bun` from its output;
+  `yarn` from `yarn.lock` and its output, `bun` from `bun.lock` and its output;
 - `pip` and `uv pip` from their output (`Successfully installed ...`,
   ` + name==version`), which also lists what the install pulled in; `uv add`,
   `poetry add` and `pipenv install` from their lockfile and output; `pipx` from
-  its output.
+  its output;
+- `go get` from its output (`go: added ...`) and `go.mod`; `cargo add` from
+  `Cargo.lock` and its output, `cargo install` from its output; `gem install`
+  from its output; `composer require` from `composer.lock` and its output;
+- `composer update` and `bundle update`: every package in the lockfile they
+  rewrote (own packages are not sent).
 
 A known-exploited or malicious version is reported to Claude as blocking: it is
 installed by then, so Claude is told to replace or remove it before going on
 and to tell you. High-risk versions are reported to Claude. When the version
 cannot be found (`pip install -q`, a global npm install, another directory),
-Claude is told it was not checked. Output is read only after a command the hook
-recognised as such an install; `cargo`, `go`, `gem` and `composer` versionless
-installs are not checked after the fact yet.
+Claude is told it was not checked (`go install x@latest` and `uv run --with x`
+print no version). Output is read only after a command the hook recognised as
+such an install. The lines read were measured in containers with each tool.
+
+**Dependency check** (the `check-dependencies` skill). Ask Claude to check the
+project's dependencies: it runs `cdgate scan`, CyberDetails' open-source
+scanner, over the project's lockfiles and reports blocked and high-risk
+versions with the upgrade that clears them. cdgate has no binary release;
+Claude asks before installing it with `go install`.
 
 **MCP connector** (`.mcp.json`). Search vulnerabilities, check product versions
 and dependency lists, read advisory details. Read-only public data.

@@ -435,6 +435,37 @@ DEPENDENCIES
 BUNDLED WITH
    2.5.22
 """
+# A bun 1.4 lockfile cut down from a real one (2026-12-13).
+BUN_LOCK = """{
+  // bun writes JSONC
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "app",
+      "dependencies": { "express": "4.17.1", "my-lodash": "npm:lodash@4.17.15", "locallib": "file:../locallib",
+        "left-pad": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz", },
+      "devDependencies": { "jest": "29.0.0", },
+      "optionalDependencies": { "fsevents": "2.3.2", },
+    },
+    "packages/y": { "name": "@acme/y", "version": "0.3.0", "dependencies": { "semver": "5.7.1", }, },
+  },
+  "packages": {
+    "@acme/y": ["@acme/y@workspace:packages/y"],
+    "express": ["express@4.17.1", "", { "dependencies": { "debug": "2.6.9" } }, "sha512-x"],
+    "express/debug": ["debug@2.6.9", "", { "dependencies": { "ms": "2.0.0" } }, "sha512-x"],
+    "express/debug/ms": ["ms@2.0.0", "", {}, "sha512-x"],
+    "fsevents": ["fsevents@2.3.2", "", { "os": "darwin" }, "sha512-x"],
+    "jest": ["jest@29.0.0", "", {}, "sha512-x"],
+    "left-pad": ["left-pad@https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz", {}, "sha512-x"],
+    "locallib": ["locallib@file:../locallib", { "dependencies": { "ms": "2.0.0" } }],
+    "my-lodash": ["lodash@4.17.15", "", {}, "sha512-x"],
+    "@acme/y/semver": ["semver@5.7.1", "", {}, "sha512-x"],
+  },
+}
+"""
+BUN_ALL = [("npm", "semver", "5.7.1"), ("npm", "express", "4.17.1"), ("npm", "debug", "2.6.9"), ("npm", "ms", "2.0.0"),
+           ("npm", "fsevents", "2.3.2"), ("npm", "jest", "29.0.0"), ("npm", "lodash", "4.17.15")]
+BUN_PROD = [p for p in BUN_ALL if p[1] != "jest"]
 GEMS = [("RubyGems", "nokogiri", "1.15.4"), ("RubyGems", "rack", "2.2.3"), ("RubyGems", "rubocop", "1.50.0")]
 UV_NOT_SENT = ("PyPI", "uv.lock", "3 package(s) from a path, git or URL source: not sent, not checked")
 UV_RELOCK = ("PyPI", "uv.lock", "without --locked or --frozen, uv sync may update uv.lock first: "
@@ -689,6 +720,67 @@ class JsonAndGemReaderTests(unittest.TestCase):
         for text, want in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(g.gemfile_lock_packages(text), want)
+
+
+class BunReaderTests(unittest.TestCase):
+    """encoding/json/v2's rules as Trivy v0.76.2 applies them to bun.lock (cdgate TestBunLock has the same cases)."""
+
+    def test_decoding_rules(self):
+        ok = {"null top": b"null", "null id": b'{"packages":{"a":[null]}}', "one element": b'{"packages":{"a":["a@1.0.0"]}}',
+              "five elements": b'{"packages":{"a":["a@1.0.0","",{},"s",7]}}', "null meta": b'{"packages":{"a":["a@1.0.0",null]}}',
+              "lv -0": b'{"lockfileVersion":-0}', "lv int64 max": b'{"lockfileVersion":9223372036854775807}',
+              "tiny number": b'{"packages":{"a":["a@1.0.0","",{"n":1e-400},"s"]}}',
+              "1e400 elsewhere": b'{"zzz":1e400,"packages":{"a":["a@1.0.0","",{},1e400]}}',
+              "case variant": b'{"packages":{},"PACKAGES":{}}', "comment utf8": b"// \xff\n{}", "unclosed block": b"{} /* x",
+              "surrogate pair": b'{"packages":{"a":["a@1.0.0\\ud83d\\ude00"]}}',
+              "null dep value": b'{"workspaces":{"":{"dependencies":{"a":null}}}}',
+              "commas": b'{"packages":{"a":["a@1.0.0",,],,},}'}
+        for name, data in ok.items():
+            self.assertIsNotNone(g.bun_lock_packages(data, True), name)
+        bad = {"duplicate": b'{"packages":{},"packages":{}}', "duplicate deep": b'{"zzz":{"q":1,"q":2}}',
+               "escaped dup": b'{"packages":{"a":["a@1"],"\\u0061":["a@2"]}}', "invalid utf8": b'{"zzz":"\xff"}',
+               "lone surrogate": b'{"packages":{"a":["a@1\\ude00"]}}', "trailing data": b"{} x", "bom": b"\xef\xbb\xbf{}",
+               "lv float": b'{"lockfileVersion":1.0}', "lv overflow": b'{"lockfileVersion":9223372036854775808}',
+               "lv bool": b'{"lockfileVersion":true}', "lv string": b'{"lockfileVersion":"1"}',
+               "big meta number": b'{"packages":{"a":["a@1.0.0","",{"n":' + b"9" * 400 + b'},"s"]}}',
+               "pkg null": b'{"packages":{"a":null}}', "pkg empty": b'{"packages":{"a":[]}}', "pkg object": b'{"packages":{"a":{}}}',
+               "id number": b'{"packages":{"a":[1]}}', "meta string": b'{"packages":{"a":["a@1.0.0","x"]}}',
+               "meta 4th string": b'{"packages":{"a":["a@1.0.0","","x","s"]}}', "ws string": b'{"workspaces":{"":"x"}}',
+               "ws name number": b'{"workspaces":{"":{"name":1}}}', "ws dep object": b'{"workspaces":{"":{"peerDependencies":{"a":{}}}}}',
+               "depth 10001": b'{"x":' + b"[" * 10000 + b"]" * 10000 + b"}", "vertical tab": b'{"packages":\x0b{}}',
+               "lone slash": b"{} /", "NaN": b'{"zzz":NaN}', "array top": b"[]", "raw control": b'{"zzz":"\x01"}',
+               "packages array": b'{"packages":[]}'}
+        for name, data in bad.items():
+            self.assertIsNone(g.bun_lock_packages(data, True), name)
+        # Nesting Go reads but this hook's json module cannot: not read, never a clean result.
+        self.assertIsNone(g.bun_lock_packages(b'{"x":' + b"[" * 5000 + b"]" * 5000 + b"}", True))
+
+    def test_jsonc_filter(self):
+        self.assertEqual(g.jsonc_to_rfc8259(b'{"a": "x//y", /* c */ "b": [1,],} // e\n'),
+                         b'{"a": "x//y",         "b": [1 ] }     \n')  # same length: offsets are kept
+        self.assertEqual(g.jsonc_to_rfc8259(b"/*/ x */{}"), b"    x */{}")  # Trivy ends `/*/` at once
+        self.assertEqual(g.jsonc_to_rfc8259(b"/* a/b */{}"), b"         {}")  # a slash alone does not end it
+        dup = b'{"packages":{"a/x":["x@1.0.0"],"x":["x@1.0.0"],"y":["y@1.0.0"]}}'
+        self.assertEqual(g.bun_lock_packages(dup, True), ([("npm", "x", "1.0.0"), ("npm", "y", "1.0.0")], 0))
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "bun.lock").write_text(BUN_LOCK, encoding="utf-8")
+            v = g.Versionless("bun", "add", d, [], {}, "npm", "express")
+            self.assertEqual(g.locked_versions(v), [("npm", "express", "4.17.1")])
+            self.assertIsNone(g.locked_versions(v._replace(args=["--cwd=x"])))
+
+    def test_names_versions_and_production(self):
+        result = g.bun_lock_packages(BUN_LOCK.encode(), True)
+        self.assertEqual(result, (BUN_ALL, 3))
+        self.assertEqual(g.bun_lock_packages(BUN_LOCK.encode(), False), (BUN_PROD, 3))
+        opt_peer = (b'{"workspaces":{"":{"dependencies":{"p":"1"},"devDependencies":{"q":"1","r":"1"}}},"packages":{'
+                    b'"p":["p@1.0.0","",{"optionalDependencies":{"q":"1"},"peerDependencies":{"r":"1"}},"s"],'
+                    b'"q":["q@1.0.0","",{},"s"],"r":["r@1.0.0","",{},"s"],"x":["x@1.0.0","",{},"s"]}}')
+        self.assertEqual(g.bun_lock_packages(opt_peer, False)[0], [("npm", "p", "1.0.0"), ("npm", "q", "1.0.0"), ("npm", "r", "1.0.0")])
+        trivy_walk = (b'{"workspaces":{"":{"dependencies":{"e":"1"},"devDependencies":{"d":"1"}}},"packages":{'
+                      b'"e":["e@1.0.0","",{"dependencies":{"d":"2"}},"s"],"e/d":["d@2.0.0"],"d":["d@1.0.0"]}}')
+        # bun resolves e's d to e/d; Trivy's walk by plain name also marks the dev d: kept, never fewer than Trivy.
+        self.assertEqual(g.bun_lock_packages(trivy_walk, False)[0],
+                         [("npm", "d", "1.0.0"), ("npm", "e", "1.0.0"), ("npm", "d", "2.0.0")])
 
 
 class LockfileTests(unittest.TestCase):
@@ -1016,13 +1108,30 @@ class LockfileTests(unittest.TestCase):
         self.write("Pipfile.lock", "{}")
         self.assertEqual(self.targets("pipenv sync")[1], [("PyPI", "Pipfile.lock", "not a lockfile pipenv writes, not read")])
 
-    def test_other_lockfile_installs_are_reported_not_silent(self):
-        for command, lockfile in (("bun install", "bun.lock"), ("bun i", "bun.lock")):
-            with self.subTest(command=command):
-                found, skipped, seen = self.targets(command)
-                self.assertTrue(seen)
-                self.assertEqual(found, [])
-                self.assertEqual(skipped, [("", lockfile, "installs from this lockfile, which this hook does not read")])
+    def test_bun_install_reads_the_lockfile(self):
+        relock = ("npm", "bun.lock", "without --frozen-lockfile, bun install may update bun.lock first: "
+                  "packages added since it was written are not checked")
+        local = ("npm", "bun.lock", "3 workspace or file/link/git/tarball package(s): not sent, not checked")
+        self.assertEqual(self.targets("bun install")[1], [("npm", "bun.lock", "no package.json in this directory: not read")])
+        self.write("package.json", "{}")
+        self.assertEqual(self.targets("bun i")[1], [("npm", "bun.lock", "no bun.lock in this directory, not checked")])
+        self.write("bun.lockb", "")
+        self.assertIn("only the binary bun.lockb", self.targets("bun i")[1][0][2])
+        self.write("bun.lock", BUN_LOCK)
+        for command in ("bun install", "bun i --frozen-lockfile"):
+            found, skipped, seen = self.targets(command)
+            self.assertTrue(seen)
+            self.assertEqual(found, BUN_ALL)
+            self.assertEqual(skipped, [local] + ([] if "frozen" in command else [relock]))
+        for command in ("bun install -p --frozen-lockfile", "bun install --production --frozen-lockfile",
+                        "bun install --omit=dev --frozen-lockfile"):
+            self.assertEqual(self.targets(command), (BUN_PROD, [local], True), command)
+        for command in ("bun install --cwd=x", "bun install -g", "bun install --filter x"):
+            self.assertEqual(self.targets(command)[1][0][2],
+                             "not read: another directory, a global install or a workspace filter is named", command)
+        self.write("bun.lock", '{"packages": {}, "packages": {}}')
+        self.assertEqual(self.targets("bun i --frozen-lockfile")[1], [("npm", "bun.lock", "not a lockfile bun writes, not read")])
+        self.assertEqual(self.targets("bun add zod@3.22.4")[0], [("npm", "zod", "3.22.4")])
         self.assertEqual(self.targets("pnpm add zod@3.22.4")[0], [("npm", "zod", "3.22.4")])
         self.assertEqual(self.targets("yarn build")[2], False)
 
@@ -1133,6 +1242,211 @@ class PostInstallTests(unittest.TestCase):
             r = g.after_install("npm install lodash", self.cwd, "added 1 package\n", "PostToolUse")
             self.assertEqual(asked[-1], [("npm", "lodash", "4.17.20")])
             self.assertEqual(r["decision"], "block")
+
+
+# Lines measured in containers on 2026-12-13 (go 1.27, cargo 1.100, gem 3.5, composer 2).
+GO_OUTPUT = """go: downloading golang.org/x/text v0.45.0
+go: added golang.org/x/text v0.45.0
+go: downgraded golang.org/x/net v0.51.0 => v0.30.0
+go: upgraded github.com/gin-gonic/gin v1.9.0 => v1.12.0
+"""
+CARGO_OUTPUT = """      Adding serde_json v1 to dependencies
+     Locking 4 packages to highest Rust 1.100.1 compatible versions
+      Adding itoa v1.0.19
+    Updating memchr v2.7.0 -> v2.8.4
+   Installed package `cowsay v0.14.0` (executable `cowsay`)
+     Ignored package `dtg v6.4.5` is already installed, use --force to override
+    Replaced package `bat v0.24.0` with `bat v0.25.0` (executable `bat`)
+"""
+GEM_OUTPUT = """Successfully installed nokogiri-1.19.7-aarch64-linux-gnu
+Successfully installed rack-session-2.1.2
+6 gems installed
+"""
+COMPOSER_OUTPUT = """  - Locking monolog/monolog (3.13.0)
+  - Upgrading psr/log (2.0.0 => 3.0.2)
+  - Installing symfony/console (v7.2.0): Extracting archive
+"""
+CARGO_LOCK = """# This file is automatically @generated by Cargo.
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "git+https://github.com/dtolnay/itoa#9339ca9"
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"""
+GO_MOD = """module example.com/m
+
+go 1.27
+
+require (
+	golang.org/x/text v0.34.0 // indirect
+	golang.org/x/tools v0.54.0
+	example.com/local v1.0.0
+)
+
+require golang.org/x/tools/gopls v0.20.0
+
+replace example.com/local => ../local
+"""
+
+
+class MorePostInstallTests(unittest.TestCase):
+    """Go, Cargo, RubyGems and Composer after the install; updates; uv pip sync and uv run --with."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.cwd = self.dir.name
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, name, text):
+        with open(os.path.join(self.cwd, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_readers_follow_cdgate(self):
+        self.assertEqual(g.cargo_lock_packages(CARGO_LOCK),
+                         ([("crates.io", "itoa", "1.0.19"), ("crates.io", "serde_json", "1.0.157")], 1))
+        self.assertEqual(g.go_mod_packages(GO_MOD), [("Go", "golang.org/x/text", "v0.34.0"),
+                                                     ("Go", "golang.org/x/tools", "v0.54.0"),
+                                                     ("Go", "golang.org/x/tools/gopls", "v0.20.0")])
+        self.assertEqual(g.go_mod_packages("require (\n a.b/c v1.0.0\n)\nreplace a.b/c => d.e/f v2.0.0\n"),
+                         [("Go", "d.e/f", "v2.0.0")])
+        self.assertEqual(g.go_mod_packages("require  a.b/c v1.0.0\n"), [])  # Go keeps the second space
+        self.assertEqual(g.gem_token("otp-2fa-1.0.0"), ("otp-2fa", "1.0.0"))  # a name part may start with a digit
+        self.assertIsNone(g.gem_token("rack"))
+
+    def test_output_lines(self):
+        new, present = g.installed_from_output(GO_OUTPUT + CARGO_OUTPUT + GEM_OUTPUT + COMPOSER_OUTPUT)
+        self.assertEqual(present, [])
+        self.assertEqual([p for p in new if p[0] != "PyPI"], [
+            ("Go", "golang.org/x/text", "v0.45.0"), ("Go", "golang.org/x/net", "v0.30.0"),
+            ("Go", "github.com/gin-gonic/gin", "v1.12.0"),
+            ("crates.io", "itoa", "1.0.19"), ("crates.io", "memchr", "2.8.4"), ("crates.io", "cowsay", "0.14.0"),
+            ("crates.io", "dtg", "6.4.5"), ("crates.io", "bat", "0.25.0"),
+            ("RubyGems", "nokogiri", "1.19.7"), ("RubyGems", "rack-session", "2.1.2"),
+            ("Packagist", "monolog/monolog", "3.13.0"), ("Packagist", "psr/log", "3.0.2"),
+            ("Packagist", "symfony/console", "v7.2.0")])
+
+    def test_locked_versions(self):
+        def v(prog, sub, name, eco, args=(), env=None):
+            return g.Versionless(prog, sub, self.cwd, list(args), env or {}, eco, name)
+        self.write("Cargo.lock", CARGO_LOCK)
+        self.assertEqual(g.locked_versions(v("cargo", "add", "serde-json", "crates.io")),
+                         [("crates.io", "serde_json", "1.0.157")])
+        self.assertIsNone(g.locked_versions(v("cargo", "add", "serde_json", "crates.io", ["--manifest-path", "x"])))
+        self.assertIsNone(g.locked_versions(v("cargo", "install", "serde_json", "crates.io")))  # no lockfile
+        self.write("go.mod", GO_MOD)
+        self.assertEqual(g.locked_versions(v("go", "get", "golang.org/x/tools/gopls/internal", "Go")),
+                         [("Go", "golang.org/x/tools/gopls", "v0.20.0")])  # the longest module path
+        self.assertEqual(g.locked_versions(v("go", "get", "golang.org/x/text", "Go")),
+                         [("Go", "golang.org/x/text", "v0.34.0")])
+        for args, env in ((["-C", "x"], {}), (["-modfile", "x.mod"], {}), ([], {"GOFLAGS": "-modfile=x.mod"})):
+            self.assertIsNone(g.locked_versions(v("go", "get", "golang.org/x/text", "Go", args, env)))
+        self.assertIsNone(g.locked_versions(v("go", "install", "golang.org/x/text", "Go")))
+        self.write("composer.lock", COMPOSER_LOCK)
+        self.assertIsNone(g.locked_versions(v("composer", "require", "monolog/monolog", "Packagist")))  # no composer.json
+        self.write("composer.json", "{}")
+        self.assertEqual(g.locked_versions(v("composer", "require", "Monolog/Monolog", "Packagist")),
+                         [("Packagist", "monolog/monolog", "3.5.0")])
+        for args, env in ((["--no-update"], {}), (["-d", "x"], {}), (["-dx"], {}), ([], {"COMPOSER": "x.json"})):
+            self.assertIsNone(g.locked_versions(v("composer", "require", "monolog/monolog", "Packagist", args, env)))
+        self.assertEqual(g.locked_versions(v("composer", "update", "", "Packagist")),
+                         [("Packagist", "monolog/monolog", "3.5.0"), ("Packagist", "phpunit/phpunit", "10.5.0")])
+        for args, env in ((["--no-dev"], {}), ([], {"COMPOSER_NO_DEV": "1"})):
+            self.assertEqual(g.locked_versions(v("composer", "update", "", "Packagist", args, env)),
+                             [("Packagist", "monolog/monolog", "3.5.0")])
+        self.write("Gemfile.lock", GEMFILE_LOCK)
+        self.assertIsNone(g.locked_versions(v("bundle", "update", "", "RubyGems")))  # no Gemfile
+        self.write("Gemfile", "")
+        self.assertEqual(g.locked_versions(v("bundle", "update", "", "RubyGems")), GEMS)
+        self.assertIsNone(g.locked_versions(v("bundle", "update", "", "RubyGems", ["--gemfile", "x"])))
+        self.assertIsNone(g.locked_versions(v("gem", "install", "rack", "RubyGems")))
+
+    def test_updates_sync_and_run_with(self):
+        update = g.UPDATE_NOTE
+        for sub in ("u", "up", "upd", "update", "upg", "upgrade"):  # measured with composer 2
+            self.assertEqual(targets(f"composer {sub}"), ([], [("Packagist", "composer.lock")], True), sub)
+        for sub in ("u", "up", "update"):  # measured with bundler
+            self.assertEqual(targets(f"bundle {sub} rack"), ([], [("RubyGems", "Gemfile.lock")], True), sub)
+        self.assertFalse(targets("composer upx")[2])
+        self.assertEqual(targets("bundle")[1], [("RubyGems", "Gemfile.lock")])  # still the install
+        self.assertNotIn(update, [w for _, _, w in g.install_targets("bundle", self.cwd)[1]])
+        vl = []
+        g.install_targets("composer -d . update --no-dev && bundle up", self.cwd, vl)
+        self.assertEqual([(x.prog, x.sub, x.eco, x.name) for x in vl],
+                         [("composer", "update", "Packagist", ""), ("bundle", "up", "RubyGems", "")])
+        self.write("r.txt", "six==1.16.0\nidna\n")
+        found, skipped, seen = g.install_targets("uv pip sync r.txt pyproject.toml --python 3.12", self.cwd)
+        self.assertEqual(found, [("PyPI", "six", "1.16.0")])
+        self.assertEqual(skipped, [("PyPI", "pyproject.toml", "not a requirements file, not read"),
+                                   ("PyPI", "r.txt", "1 line(s) without an exact version")])
+        self.assertFalse(targets("pip sync r.txt")[2])  # pip has no sync; pip-tools is pip-sync
+        vl = []
+        g.install_targets("pip install -r r.txt", self.cwd, vl)
+        self.assertEqual([(x.eco, x.name) for x in vl], [("PyPI", "")])  # unpinned lines: checked after
+        for cmd in ('uv run --with "six==1.16.0,idna==3.7" pytest', "uv run -w=six==1.16.0 -widna==3.7 pytest",
+                    "uv run -qw six==1.16.0 --with=idna==3.7 python -m x", "uv --directory d run --with six==1.16.0,idna==3.7 x"):
+            self.assertEqual(targets(cmd)[0], [("PyPI", "six", "1.16.0"), ("PyPI", "idna", "3.7")], cmd)
+        self.assertEqual(targets("uv run pytest --with six==1.16.0"), ([], [], False))  # pytest's own argument
+        self.assertEqual(targets("uv run pytest"), ([], [], False))
+        self.assertEqual(targets("uv run --python 3.12 --with six x")[1], [("PyPI", "six")])
+        self.assertEqual(targets("uv run --with-editable ./lib x")[1], [("PyPI", "./lib")])
+        self.write("w.txt", "six==1.15.0\n")
+        self.assertEqual(g.install_targets("uv run --with-requirements w.txt x", self.cwd)[0], [("PyPI", "six", "1.15.0")])
+
+    def test_after_install(self):
+        asked = []
+
+        def fake_check(packages, notes):
+            asked.append(list(packages))
+            return [g.label(p) + ": known exploited" for p in packages], []
+
+        with mock.patch.object(g, "check", fake_check):
+            r = g.after_install("gem install nokogiri rack-session", self.cwd, GEM_OUTPUT, "PostToolUse")
+            self.assertEqual(asked[-1], [("RubyGems", "nokogiri", "1.19.7"), ("RubyGems", "rack-session", "2.1.2")])
+            self.assertEqual(r["decision"], "block")
+            g.after_install("go get golang.org/x/text", self.cwd, GO_OUTPUT, "PostToolUseFailure")
+            self.assertEqual(asked[-1], [("Go", "golang.org/x/text", "v0.45.0"), ("Go", "golang.org/x/net", "v0.30.0"),
+                                         ("Go", "github.com/gin-gonic/gin", "v1.12.0")])
+            g.after_install("cargo install cowsay", self.cwd, CARGO_OUTPUT, "PostToolUse")
+            self.assertIn(("crates.io", "cowsay", "0.14.0"), asked[-1])
+            self.write("go.mod", GO_MOD)  # `go get` of a module already at that version prints nothing
+            g.after_install("go get golang.org/x/text", self.cwd, "", "PostToolUse")
+            self.assertEqual(asked[-1], [("Go", "golang.org/x/text", "v0.34.0")])
+            calls = len(asked)
+            r = g.after_install("go install golang.org/x/tools/cmd/stringer@latest", self.cwd, "", "PostToolUse")
+            self.assertIn("golang.org/x/tools/cmd/stringer (Go): the installed version could not be determined",
+                          r["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(len(asked), calls)
+            self.write("composer.json", "{}")
+            self.write("composer.lock", COMPOSER_LOCK)
+            g.after_install("composer update", self.cwd, "Nothing to modify in lock file\n", "PostToolUse")
+            self.assertEqual(asked[-1], [("Packagist", "monolog/monolog", "3.5.0"), ("Packagist", "phpunit/phpunit", "10.5.0")])
+            self.write("r.txt", "six==1.16.0\nidna\n")
+            r = g.after_install("uv pip sync r.txt", self.cwd, " + idna==3.10\n + six==1.16.0\n", "PostToolUse")
+            self.assertEqual(asked[-1], [("PyPI", "idna", "3.10")])  # six was checked before the install
+            self.assertNotIn("hookSpecificOutput", r)  # the output named the versions: no "not determined" note
+            r = g.after_install("pip install -r r.txt", self.cwd, "", "PostToolUse")
+            self.assertIn("PyPI: the versions this command installed could not be determined",
+                          r["hookSpecificOutput"]["additionalContext"])
+            calls = len(asked)  # pip's single-package line is not a gem, and gem's is not pip's
+            g.after_install('pip install "six<2"', self.cwd, "Successfully installed six-1.17.0\n", "PostToolUse")
+            self.assertEqual(asked[-1], [("PyPI", "six", "1.17.0")])
+            g.after_install('gem install rack -v "~> 3"', self.cwd, "Successfully installed rack-3.2.9\n", "PostToolUse")
+            self.assertEqual(asked[-1], [("RubyGems", "rack", "3.2.9")])
 
 
 class RateLimitTests(unittest.TestCase):
@@ -1530,6 +1844,25 @@ class EndToEndTests(unittest.TestCase):
         event["tool_input"]["command"] = "cat install.log"  # the same text from another command is not read
         self.assertEqual(self.run_hook(event).stdout, "")
         self.assertEqual(self.requests, [])
+
+    def test_update_sends_only_registry_packages(self):
+        with tempfile.TemporaryDirectory(prefix="secret-project-") as d:
+            for name, text in (("Gemfile", ""), ("Gemfile.lock", GEMFILE_LOCK), ("composer.json", "{}"),
+                               ("composer.lock", COMPOSER_LOCK)):
+                Path(d, name).write_text(text, encoding="utf-8")
+            pre = self.run_hook({"tool_name": "Bash", "cwd": d, "tool_input": {"command": "bundle update && composer u"}})
+            self.assertIn("checked right after it runs", json.loads(pre.stdout)["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(self.requests, [])
+            p = self.run_hook({"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": d,
+                               "tool_input": {"command": "bundle update && composer u"},
+                               "tool_response": {"stdout": "Bundle updated!\n", "stderr": ""}})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["decision"], "block")
+        sent = [x for _, _, body in self.requests for x in body["packages"]]
+        self.assertEqual(sent, [{"ecosystem": e, "name": n, "version": v} for e, n, v in GEMS + [
+            ("Packagist", "monolog/monolog", "3.5.0"), ("Packagist", "phpunit/phpunit", "10.5.0")]])
+        for own in ("myapp", "acme_lib", "acme/lib", "rack-test", "secret-project"):
+            self.assertNotIn(own, json.dumps([b for _, _, b in self.requests]))
 
     def test_non_install_and_other_tools_make_no_request(self):
         for event in ({"tool_name": "Bash", "tool_input": {"command": "ls"}},

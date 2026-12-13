@@ -10,7 +10,8 @@ read locally: `pip install -r <file>` (pinned lines), `npm install` /
 `pnpm install` (pnpm-lock.yaml), `yarn` / `yarn install` (yarn.lock),
 `poetry install` / `poetry sync` (poetry.lock), `uv sync` (uv.lock),
 `pipenv sync` / `pipenv install` (Pipfile.lock), `composer install`
-(composer.lock) and `bundle install` (Gemfile.lock).
+(composer.lock), `bundle install` (Gemfile.lock), `bun install` (bun.lock) and
+`uv pip sync` (requirements files).
 Only ecosystem, package name and version leave the machine: never the command,
 a path, file contents or the environment.
 
@@ -22,7 +23,8 @@ a path, file contents or the environment.
   listed for Claude, so a missing check never reads as a clean one.
 - After an install without an exact version (PostToolUse, PostToolUseFailure),
   the version it got is read from the lockfile or the tool's output and
-  checked; Claude is told to replace a blocked one at once.
+  checked; Claude is told to replace a blocked one at once. `composer update`
+  and `bundle update` are checked the same way, over the lockfile they rewrote.
 
 The hook fails open: a crash or a timeout lets the command run, as Claude Code
 does for any hook that exits with a code other than 0 or 2. Standard library
@@ -32,6 +34,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -44,7 +47,7 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
 QUERY_PATH = "/api/v1/sca/query"
@@ -89,9 +92,7 @@ REQ_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*===?\s*([^\
 REQ_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 CHDIR = {"cd", "pushd", "popd"}
 # Installs from a lockfile this hook does not read: reported, never silent.
-LOCKFILE_INSTALLS = {
-    ("bun", "install"): "bun.lock", ("bun", "i"): "bun.lock",
-}
+BUN_LOCATION_FLAGS = {"--cwd", "-g", "--global", "-F", "--filter"}
 
 # yarn.lock entry header (cdgate devgraph.go yarnPattern / yarnAlias). Go's \s is [\t\n\f\r ].
 YARN_PATTERN = re.compile(r'^[\t\n\f\r ]?\\?"?([^\t\n\f\r ]+?)@(?:([^\t\n\f\r ]+?):)?(.+?)\\?"?:?$')
@@ -126,7 +127,7 @@ UV_PART_FLAGS = {"--no-dev", "--only-dev", "--no-group", "--no-default-groups", 
 UV_PART_ENV = {"UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS"}
 UV_SHORT_VALUE = "pifCP"  # short options of `uv sync` that take a value (-P is --upgrade-package)
 # Environment read for these tools' decisions (the rest of the environment is never looked at).
-ENV_PREFIXES = ("UV_", "PIPENV_", "COMPOSER", "BUNDLE_")
+ENV_PREFIXES = ("UV_", "PIPENV_", "COMPOSER", "BUNDLE_", "GOFLAGS")
 # pipenv (click, measured with 2024.4.1): no abbreviations; unknown flags become package names.
 PIPENV_VALUE_FLAGS = {"-e", "--editable", "-r", "--requirements", "-i", "--index", "--categories",
                       "--extra-pip-args", "--python", "--pypi-mirror"}
@@ -165,6 +166,24 @@ NPX_VALUE_FLAGS = {"-c", "--call", "--cache", "--registry", "--prefix", "-w", "-
 UVX_SPEC_FLAGS = {"--from", "--spec"}
 UVX_VALUE_FLAGS = {"--with", "-w", "--python", "-p", "--index", "--index-url", "--extra-index-url",
                    "--default-index", "--pip-args", "--with-requirements"}
+# Options that take a value, from `uv pip sync --help` and `uv run --help` (uv 0.9.9, 2026-12-13).
+UV_PIP_SYNC_VALUE = {"--allow-insecure-host", "--build-constraints", "--cache-dir", "--color", "--config-file",
+                     "--config-setting", "--config-settings-package", "--constraints", "--default-index",
+                     "--directory", "--exclude-newer", "--exclude-newer-package", "--extra", "--extra-index-url",
+                     "--find-links", "--group", "--index", "--index-strategy", "--index-url", "--keyring-provider",
+                     "--link-mode", "--no-binary", "--only-binary", "--prefix", "--project", "--python",
+                     "--python-platform", "--python-version", "--refresh-package", "--reinstall-package",
+                     "--target", "--torch-backend", "-C", "-b", "-c", "-f", "-i", "-p"}
+UV_RUN_VALUE = {"--allow-insecure-host", "--cache-dir", "--color", "--config-file", "--config-setting",
+                "--config-settings-package", "--default-index", "--directory", "--env-file", "--exclude-newer",
+                "--exclude-newer-package", "--extra", "--extra-index-url", "--find-links", "--fork-strategy",
+                "--group", "--index", "--index-strategy", "--index-url", "--keyring-provider", "--link-mode",
+                "--no-binary-package", "--no-build-isolation-package", "--no-build-package", "--no-extra",
+                "--no-group", "--only-group", "--package", "--prerelease", "--project", "--python",
+                "--python-platform", "--refresh-package", "--reinstall-package", "--resolution",
+                "--upgrade-package", "--with", "--with-editable", "--with-requirements"}
+UV_RUN_SHORT_VALUE = "CPfipw"
+UPDATE_NOTE = "versions are chosen by the update; checked right after it runs"
 
 Package = Tuple[str, str, str]   # (ecosystem, name, version), ecosystem as the API names it
 Unchecked = Tuple[str, str, str]  # (ecosystem, name or file, reason)
@@ -395,6 +414,40 @@ def run_specs(args: List[str], spec_flags: set, value_flags: set) -> List[str]:
     return flagged or ([first] if first else [])
 
 
+def uv_run_with(args: List[str]) -> Tuple[List[str], List[str], List[str]]:
+    """(--with packages, --with-requirements files, --with-editable paths) of `uv run`, read up
+    to the command it runs (what follows is the command's own). Values are comma-separated and
+    `-w=x`, `-wx`, `--with=x` all work (measured, uv 0.9.9)."""
+    out: Dict[str, List[str]] = {"--with": [], "--with-requirements": [], "--with-editable": []}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--" or a == "-" or not a.startswith("-"):
+            break
+        key, value = None, ""
+        if a.startswith("--"):
+            k, eq, v = a.partition("=")
+            if k in UV_RUN_VALUE:
+                key, value = k, v
+                if not eq:
+                    value = args[i + 1] if i + 1 < len(args) else ""
+                    i += 1
+        else:
+            for j, c in enumerate(a[1:], 1):
+                if c in UV_RUN_SHORT_VALUE:
+                    key, value = ("--with" if c == "w" else c), a[j + 1:]
+                    if value.startswith("="):
+                        value = value[1:]
+                    elif not value:
+                        value = args[i + 1] if i + 1 < len(args) else ""
+                        i += 1
+                    break
+        if key in out:
+            out[key].extend(x for x in value.split(",") if x)
+        i += 1
+    return out["--with"], out["--with-requirements"], out["--with-editable"]
+
+
 def uvx_to_pip(spec: str) -> str:
     """uvx takes `ruff@0.4.4` as well as `ruff==0.4.4`."""
     if "==" not in spec and "@" in spec and "://" not in spec:
@@ -419,6 +472,17 @@ def clean(value: object, limit: int) -> Optional[str]:
 
 def read_local(base: str, name: str) -> Tuple[Optional[str], str]:
     """(text, "") or (None, reason). Read here only; never sent anywhere."""
+    data, why = read_local_bytes(base, name)
+    if data is None:
+        return None, why
+    try:
+        return data.decode("utf-8-sig"), ""
+    except UnicodeDecodeError:
+        return None, "not UTF-8, not read"
+
+
+def read_local_bytes(base: str, name: str) -> Tuple[Optional[bytes], str]:
+    """(bytes, "") or (None, reason), as read_local without decoding."""
     path = name if os.path.isabs(name) else os.path.join(base, name)
     try:
         with open(path, "rb") as f:
@@ -434,10 +498,7 @@ def read_local(base: str, name: str) -> Tuple[Optional[str], str]:
         return None, "not a regular file, not read"
     except OSError:
         return None, "could not be read"
-    try:
-        return data.decode("utf-8-sig"), ""
-    except UnicodeDecodeError:
-        return None, "not UTF-8, not read"
+    return data, ""
 
 
 def requirements_packages(text: str) -> Tuple[List[Package], int, List[str]]:
@@ -1189,6 +1250,282 @@ def go_json_map(obj: object, kind: Dict[str, Optional[type]]) -> Optional[Dict[s
     return out
 
 
+# bun.lock: cdgate's bun_lock.go (Trivy's JSONC filter and encoding/json/v2's rules, measured
+# against trivy v0.76.2; names and versions from the identifier, bun's own key resolution).
+BUN_MAX_DEPTH = 10000
+BUN_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]')
+
+
+def jsonc_to_rfc8259(src: bytes) -> bytes:
+    """Trivy's ToRFC8259: comments become spaces (newlines, tabs and CRs kept) and commas before a
+    closing bracket are blanked."""
+    dst = bytearray(src)
+    state, escaped, last, pos, i = "normal", False, 0, 0, 0
+    while i < len(src):
+        b = src[i]
+        if state == "str":
+            if escaped:
+                escaped = False
+            elif b == 0x5C:
+                escaped = True
+            elif b == 0x22:
+                state = "normal"
+        elif state == "line":
+            if b == 0x0A:
+                state = "normal"
+            elif b not in (0x0A, 0x09, 0x0D):
+                dst[pos] = 0x20
+        elif state == "block":
+            if last == 0x2A and b == 0x2F:
+                state = "normal"
+                dst[pos] = 0x20
+            elif b not in (0x0A, 0x09, 0x0D):
+                dst[pos] = 0x20
+        elif b == 0x22:
+            state = "str"
+        elif b == 0x2F:
+            if i + 1 >= len(src):
+                return bytes(dst)  # a lone '/' at the end stays, and fails the decode
+            nxt = src[i + 1]
+            if nxt in (0x2F, 0x2A):
+                state = "line" if nxt == 0x2F else "block"
+                dst[pos] = dst[pos + 1] = 0x20
+                last, pos, i = nxt, pos + 2, i + 2
+                continue
+        elif b in (0x5D, 0x7D):
+            for j in range(pos - 1, -1, -1):
+                c = dst[j]
+                if c in (0x20, 0x09, 0x0A, 0x0D):
+                    continue
+                if c != 0x2C:
+                    break
+                dst[j] = 0x20
+        last, pos, i = b, pos + 1, i + 1
+    return bytes(dst)
+
+
+class GoInt(str):
+    """A JSON integer literal, kept as text."""
+
+
+class GoFloat(str):
+    """A JSON number with a fraction or an exponent, kept as text."""
+
+
+def bun_json(data: bytes) -> object:
+    """bun.lock decoded with encoding/json/v2's well-formedness rules; raises ValueError.
+    RecursionError: nested deeper than this hook reads (Go reads up to 10000 levels)."""
+    text = jsonc_to_rfc8259(data).decode("utf-8")  # invalid UTF-8 fails the file
+    depth = deepest = 0
+    for m in BUN_TOKENS.finditer(text):
+        t = m.group(0)
+        if t in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif t in "]}":
+            depth -= 1
+    if deepest > BUN_MAX_DEPTH:
+        raise ValueError("nesting too deep")
+    if deepest > sys.getrecursionlimit() - 100:
+        raise RecursionError("nesting too deep for this hook")
+
+    def pairs(items: List[Tuple[str, object]]) -> dict:
+        out = dict(items)
+        if len(out) != len(items):
+            raise ValueError("duplicate name")
+        return out
+
+    def no_constant(name: str) -> object:
+        raise ValueError(name)
+
+    doc = json.loads(text, object_pairs_hook=pairs, parse_int=GoInt, parse_float=GoFloat, parse_constant=no_constant)
+    stack = [doc]
+    while stack:  # a lone surrogate escape fails the file
+        x = stack.pop()
+        if isinstance(x, dict):
+            stack.extend(x.keys())
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+        elif isinstance(x, str) and not isinstance(x, (GoInt, GoFloat)) and \
+                any("\ud800" <= c <= "\udfff" for c in x):
+            raise ValueError("lone surrogate")
+    return doc
+
+
+def bun_any_ok(value: object) -> bool:
+    """A value decoded into Go's `any`: every number must fit a float64."""
+    stack = [value]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, (GoInt, GoFloat)):
+            try:
+                if math.isinf(float(x)):
+                    return False
+            except (OverflowError, ValueError):
+                return False
+        elif isinstance(x, dict):
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+    return True
+
+
+def bun_string_map(value: object) -> Optional[List[str]]:
+    """Go's map[string]string: an object (or null) of strings (or nulls); None on a decode error."""
+    if value is None:
+        return []
+    if not isinstance(value, dict) or any(v is not None and (not isinstance(v, str) or isinstance(v, (GoInt, GoFloat)))
+                                          for v in value.values()):
+        return None
+    return list(value)
+
+
+def is_json_string(value: object) -> bool:
+    return isinstance(value, str) and not isinstance(value, (GoInt, GoFloat))
+
+
+def read_bun_lock(data: bytes) -> Optional[Tuple[Dict[str, Tuple[str, Optional[dict]]], Dict[str, Tuple[str, List[str]]]]]:
+    """({key: (identifier, package info)}, {workspace: (name, production dependency names)}),
+    or None when Trivy fails the file."""
+    try:
+        doc = bun_json(data)
+    except (ValueError, RecursionError):
+        return None
+    pkgs: Dict[str, Tuple[str, Optional[dict]]] = {}
+    wss: Dict[str, Tuple[str, List[str]]] = {}
+    if doc is None:
+        return pkgs, wss
+    if not isinstance(doc, dict):
+        return None
+    lv = doc.get("lockfileVersion")
+    if lv is not None and (not isinstance(lv, GoInt) or not -(1 << 63) <= int(lv) < (1 << 63)):
+        return None
+    workspaces = doc.get("workspaces")
+    if workspaces is not None:
+        if not isinstance(workspaces, dict):
+            return None
+        for key, w in workspaces.items():
+            name, prod = "", []
+            if w is not None:
+                if not isinstance(w, dict):
+                    return None
+                for f in ("name", "version"):
+                    if w.get(f) is not None and not is_json_string(w[f]):
+                        return None
+                name = w.get("name") or ""
+                for f in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+                    names = bun_string_map(w.get(f))
+                    if names is None:
+                        return None
+                    if f != "devDependencies":
+                        prod += names
+            wss[key] = (name, prod)
+    packages = doc.get("packages")
+    if packages is not None:
+        if not isinstance(packages, dict):
+            return None
+        for key, raw in packages.items():
+            if not isinstance(raw, list) or not raw:  # Trivy's ParsedPackage: [identifier, ...]
+                return None
+            ident = raw[0]
+            if ident is not None and not is_json_string(ident):
+                return None
+            meta = None
+            if len(raw) > 1:
+                meta = raw[2] if len(raw) > 3 else raw[1]
+                if meta is not None and (not isinstance(meta, dict) or not bun_any_ok(meta)):
+                    return None
+            pkgs[key] = (ident or "", meta)
+    return pkgs, wss
+
+
+def bun_segments(key: str) -> List[str]:
+    """"@babel/core/debug" -> ["@babel/core", "debug"]."""
+    parts, out, i = key.split("/"), [], 0
+    while i < len(parts):
+        if parts[i].startswith("@") and i + 1 < len(parts):
+            out.append(parts[i] + "/" + parts[i + 1])
+            i += 2
+        else:
+            out.append(parts[i])
+            i += 1
+    return out
+
+
+def bun_resolve(pkgs: dict, start: List[str], dep: str) -> Optional[str]:
+    """The key bun installed `dep` at for a package at `start`: the nearest enclosing copy."""
+    for i in range(len(start), -1, -1):
+        key = "/".join(start[:i] + [dep])
+        if key in pkgs:
+            return key
+    return None
+
+
+def bun_meta_names(meta: Optional[dict], *fields: str) -> List[str]:
+    return [n for f in fields if meta is not None and isinstance(meta.get(f), dict) for n in meta[f]]
+
+
+def bun_prod(pkgs: dict, wss: dict) -> set:
+    """The keys installed for production: bun's resolution from every workspace's production
+    dependencies, plus Trivy's walk by plain names (so never fewer than Trivy)."""
+    prod: set = set()
+    stack: List[str] = []
+    for name, deps in wss.values():
+        start = bun_segments(name) if name and name in pkgs else []
+        for d in deps:
+            k = bun_resolve(pkgs, start, d)
+            if k is not None and k not in prod:
+                prod.add(k)
+                stack.append(k)
+    while stack:
+        k = stack.pop()
+        for d in bun_meta_names(pkgs[k][1], "dependencies", "optionalDependencies", "peerDependencies"):
+            r = bun_resolve(pkgs, bun_segments(k), d)
+            if r is not None and r not in prod:
+                prod.add(r)
+                stack.append(r)
+    direct = {d for _, deps in wss.values() for d in deps}
+    seen: set = set()
+    todo = [k for k in pkgs if k in direct and k not in wss]
+    while todo:
+        k = todo.pop()
+        if k in seen:
+            continue
+        seen.add(k)
+        if k in pkgs:
+            prod.add(k)
+            todo.extend(bun_meta_names(pkgs[k][1], "dependencies"))
+    return prod
+
+
+def bun_lock_packages(data: bytes, include_dev: bool) -> Optional[Tuple[List[Package], int]]:
+    """bun.lock -> (packages, workspace members and file/link/git/tarball packages: not sent), as
+    cdgate's parseBunLock reads it. None if Trivy fails the file."""
+    result = read_bun_lock(data)
+    if result is None:
+        return None
+    pkgs, wss = result
+    prod = None if include_dev else bun_prod(pkgs, wss)
+    out: List[Package] = []
+    local = 0
+    for key in sorted(pkgs):  # Go's sort.Strings: byte order, which is code point order for UTF-8
+        ident = pkgs[key][0]
+        at = ident.rfind("@")
+        if at <= 0:
+            continue  # no "name@version"
+        name, version = ident[:at], ident[at + 1:]
+        if key in wss or not version or any(c in version for c in ":/#"):
+            local += 1  # a workspace member, or a file/link/git/tarball package
+            continue
+        if prod is not None and key not in prod:
+            continue
+        n, v = clean(name, 214), clean(version, 100)
+        if n and v:
+            out.append(("npm", n, v))
+    return list(dict.fromkeys(out)), local
+
+
 def pipfile_lock_packages(text: str, include_dev: bool) -> Optional[Tuple[List[Package], int]]:
     """Pipfile.lock -> (packages, entries without an exact pin: git or path, not sent), as cdgate's
     parsePipfileLock reads it. None if it is not a lockfile pipenv writes."""
@@ -1283,6 +1620,84 @@ def gemfile_lock_packages(text: str) -> Optional[Tuple[List[Package], int]]:
         if n and v:
             out.append(("RubyGems", n, v))
     return out, local
+
+
+# cdgate text_locks.go tomlKV / goReq / goReplace. Go's \s is [\t\n\f\r ].
+TOML_KV = re.compile(r'^([A-Za-z_-]+)[\t\n\f\r ]*=[\t\n\f\r ]*"((?:[^"\\]|\\.)*)"[\t\n\f\r ]*$')
+GO_REQ = re.compile(r"^([^\t\n\f\r ]+)[\t\n\f\r ]+(v[^\t\n\f\r ]+)([\t\n\f\r ]*//[\t\n\f\r ]*indirect)?")
+GO_REPLACE = re.compile(r"^([^\t\n\f\r ]+)(?:[\t\n\f\r ]+v[^\t\n\f\r ]+)?[\t\n\f\r ]*=>[\t\n\f\r ]*"
+                        r"([^\t\n\f\r ]+)(?:[\t\n\f\r ]+(v[^\t\n\f\r ]+))?")
+
+
+def cargo_lock_packages(text: str) -> Tuple[List[Package], int]:
+    """Cargo.lock -> (crates, crates of this workspace: not sent), as cdgate's parseCargoLock
+    reads it: a line reader over the `[[package]]` tables."""
+    tables: List[Dict[str, str]] = []
+    cur: Optional[Dict[str, str]] = None
+    for line in go_lines(text):
+        t = line.strip(GO_SPACE)
+        if t == "[[package]]":
+            cur = {}
+            tables.append(cur)
+            continue
+        if t.startswith("["):
+            cur = None  # another table ([package.dependencies], [metadata])
+            continue
+        m = TOML_KV.match(t) if cur is not None else None
+        if m and m.group(1) in ("name", "version", "source"):
+            cur[m.group(1)] = m.group(2)
+    out: List[Package] = []
+    local = 0
+    for p in tables:
+        if not p.get("source"):
+            local += 1  # a crate of this workspace: its name is not sent
+            continue
+        n, v = clean(p.get("name", ""), 214), clean(p.get("version", ""), 100)
+        if n and v:
+            out.append(("crates.io", n, v))
+    return out, local
+
+
+def go_mod_packages(text: str) -> List[Package]:
+    """go.mod -> required modules after `replace`, as cdgate's parseGoMod reads it; a module
+    replaced by a local directory is left out."""
+    reqs: List[Tuple[str, str]] = []
+    replace: Dict[str, Tuple[str, str]] = {}
+    block = ""
+    for line in go_lines(text):
+        t = line.strip(GO_SPACE)
+        if t.startswith("//"):
+            continue
+        if t == ")":
+            block = ""
+            continue
+        if t.endswith("(") and (t.startswith("require") or t.startswith("replace")):
+            block = re.split("[" + GO_SPACE + "]", t, maxsplit=1)[0]  # strings.Fields(t)[0]
+            continue
+        if t.startswith("require "):
+            t, block = t[len("require "):], "require-one"
+        elif t.startswith("replace "):
+            t, block = t[len("replace "):], "replace-one"
+        if block in ("require", "require-one"):
+            m = GO_REQ.match(t)
+            if m:
+                reqs.append((m.group(1), m.group(2)))
+        elif block in ("replace", "replace-one"):
+            m = GO_REPLACE.match(t)
+            if m:
+                replace[m.group(1)] = (m.group(2), m.group(3) or "")
+        if block in ("require-one", "replace-one"):
+            block = ""
+    out: List[Package] = []
+    for path, version in reqs:
+        if path in replace:
+            if not replace[path][1]:
+                continue  # replaced by a local directory: not a module version
+            path, version = replace[path]
+        n, v = clean(path, 214), clean(version, 100)
+        if n and v:
+            out.append(("Go", n, v))
+    return out
 
 
 def from_requirements(base: Optional[str], files: List[str], found: List[Package],
@@ -1513,20 +1928,25 @@ def from_pipenv_lock(sub: str, base: Optional[str], args: List[str], env: Dict[s
                         "first: packages added since Pipfile.lock was written are not checked"))
 
 
+def composer_elsewhere(base: Optional[str], args: List[str], env: Dict[str, str]) -> str:
+    """Why composer.lock in `base` may not be the one the command uses ("" when it is)."""
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+    if base is None:
+        return "not read: the command changes directory first"
+    if "--working-dir" in flags or "d" in short_letters(args, "d") or "COMPOSER" in env:
+        return "not read: another project directory or composer.json is named"
+    if not os.path.isfile(os.path.join(base, "composer.json")):
+        return "no composer.json in this directory: composer looks in parent directories, not read"
+    return ""
+
+
 def from_composer_lock(base: Optional[str], args: List[str], env: Dict[str, str], found: List[Package],
                        skipped: List[Unchecked]) -> None:
     """`composer install` installs composer.lock (also when composer.json has changed since:
     composer warns and keeps the lock), require-dev unless --no-dev."""
     flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
-    if base is None:
-        why = "not read: the command changes directory first"
-    elif "--working-dir" in flags or "d" in short_letters(args, "d") or "COMPOSER" in env:
-        why = "not read: another project directory or composer.json is named"
-    elif not os.path.isfile(os.path.join(base, "composer.json")):
-        why = "no composer.json in this directory: composer looks in parent directories, not read"
-    else:
-        why = ""
-    if why:
+    why = composer_elsewhere(base, args, env)
+    if why or base is None:
         skipped.append(("Packagist", "composer.lock", why))
         return
     text, why = read_local(base, "composer.lock")
@@ -1545,6 +1965,42 @@ def from_composer_lock(base: Optional[str], args: List[str], env: Dict[str, str]
                         f"{result[1]} package(s) from a path repository: not sent, not checked"))
 
 
+def from_bun_lock(base: Optional[str], args: List[str], found: List[Package], skipped: List[Unchecked]) -> None:
+    """`bun install` installs bun.lock, devDependencies unless -p/--production/--omit=dev
+    (flags from `bun install --help`, bun 1.4.5)."""
+    flags = {a.split("=", 1)[0] for a in args}
+    if base is None:
+        why = "not read: the command changes directory first"
+    elif flags & BUN_LOCATION_FLAGS:
+        why = "not read: another directory, a global install or a workspace filter is named"
+    elif not os.path.isfile(os.path.join(base, "package.json")):
+        why = "no package.json in this directory: not read"
+    else:
+        why = ""
+    if why:
+        skipped.append(("npm", "bun.lock", why))
+        return
+    data, why = read_local_bytes(base, "bun.lock")
+    if data is None:
+        binary = os.path.isfile(os.path.join(base, "bun.lockb"))
+        skipped.append(("npm", "bun.lock", "only the binary bun.lockb is here, not read: `bun install "
+                        "--save-text-lockfile` writes bun.lock" if binary else
+                        "no bun.lock in this directory, not checked" if why == "file not found, not read" else why))
+        return
+    omit = {a.split("=", 1)[1] for a in args if a.startswith("--omit=")}  # the form bun's help shows
+    result = bun_lock_packages(data, include_dev=not (flags & {"-p", "--production"} or "dev" in omit))
+    if result is None:
+        skipped.append(("npm", "bun.lock", "not a lockfile bun writes, not read"))
+        return
+    found.extend(result[0])
+    if result[1]:
+        skipped.append(("npm", "bun.lock", f"{result[1]} workspace or file/link/git/tarball package(s): "
+                        "not sent, not checked"))
+    if "--frozen-lockfile" not in flags:
+        skipped.append(("npm", "bun.lock", "without --frozen-lockfile, bun install may update bun.lock first: "
+                        "packages added since it was written are not checked"))
+
+
 def bundle_config(base: str) -> str:
     """The project's and the user's bundler settings, read here only."""
     text = ""
@@ -1554,23 +2010,28 @@ def bundle_config(base: str) -> str:
     return text
 
 
+def bundle_elsewhere(base: Optional[str], args: List[str], env: Dict[str, str], config: str) -> str:
+    """Why Gemfile.lock in `base` may not be the one the command uses ("" when it is)."""
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
+    if base is None:
+        return "not read: the command changes directory first"
+    if "--gemfile" in flags or env.keys() & {"BUNDLE_GEMFILE", "BUNDLE_APP_CONFIG"} or \
+            re.search(r"^BUNDLE_GEMFILE:", config, re.MULTILINE):
+        return "not read: another Gemfile is named"
+    if not os.path.isfile(os.path.join(base, "Gemfile")):
+        return "no Gemfile in this directory: bundler looks in parent directories, not read"
+    return ""
+
+
 def from_bundle_lock(base: Optional[str], args: List[str], env: Dict[str, str], found: List[Package],
                      skipped: List[Unchecked]) -> None:
     """`bundle` / `bundle install` install Gemfile.lock. It does not mark groups, so every gem is checked."""
     flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
     config = bundle_config(base) if base is not None else ""
-    if base is None:
-        why = "not read: the command changes directory first"
-    elif "--gemfile" in flags or env.keys() & {"BUNDLE_GEMFILE", "BUNDLE_APP_CONFIG"} or \
-            re.search(r"^BUNDLE_GEMFILE:", config, re.MULTILINE):
-        why = "not read: another Gemfile is named"
-    elif not os.path.isfile(os.path.join(base, "Gemfile")):
-        why = "no Gemfile in this directory: bundler looks in parent directories, not read"
-    elif "--without" in flags or "BUNDLE_WITHOUT" in env:
+    why = bundle_elsewhere(base, args, env, config)
+    if not why and ("--without" in flags or "BUNDLE_WITHOUT" in env):
         why = "not read: this install leaves part of the lockfile out"
-    else:
-        why = ""
-    if why:
+    if why or base is None:
         skipped.append(("RubyGems", "Gemfile.lock", why))
         return
     text, why = read_local(base, "Gemfile.lock")
@@ -1661,7 +2122,8 @@ def install_targets(command: str, cwd: Optional[str] = None,
                 bool(set(env) & UV_LOCATION_ENV)
             if rest[:1] == ["sync"]:
                 rest = rest + lead  # the location check reads them
-        if prog == "uv" and rest[:1] == ["pip"]:
+        uv_pip = prog == "uv" and rest[:1] == ["pip"]
+        if uv_pip:
             prog, rest = "pip", rest[1:]
         if prog in ("pnpm", "yarn", "poetry", "composer"):
             rest = hoist_subcommand(rest, poetry=prog == "poetry", composer=prog == "composer")
@@ -1704,10 +2166,31 @@ def install_targets(command: str, cwd: Optional[str] = None,
         elif prog == "bundle" and (sub in ("", "i") or (len(sub) >= 3 and "install".startswith(sub))):
             seen = True
             from_bundle_lock(base, args, env, found, skipped)
-        elif (prog, sub) in LOCKFILE_INSTALLS and not (prog == "bun" and package_args(args)):
+        elif (prog == "composer" and (sub == "u" or (len(sub) >= 2 and ("update".startswith(sub) or
+                                                                       "upgrade".startswith(sub))))) or \
+                (prog == "bundle" and sub and "update".startswith(sub)):  # measured: composer u/up/upd/upg, bundle u/up
             seen = True
-            lockfile = LOCKFILE_INSTALLS[(prog, sub)]
-            skipped.append(("", lockfile, "installs from this lockfile, which this hook does not read"))
+            skipped.append(("Packagist", "composer.lock", UPDATE_NOTE) if prog == "composer"
+                           else ("RubyGems", "Gemfile.lock", UPDATE_NOTE))
+        elif uv_pip and sub == "sync":
+            seen = True
+            files = [x for x, f in positional(args, UV_PIP_SYNC_VALUE) if f is None]
+            for x in files:
+                if x == "-" or x.endswith((".toml", ".py", ".cfg")):
+                    skipped.append(("PyPI", x, "not a requirements file, not read"))
+            from_requirements(None if uv_dir else base,
+                              [x for x in files if x != "-" and not x.endswith((".toml", ".py", ".cfg"))],
+                              found, skipped)
+        elif prog == "uv" and sub == "run":
+            specs, req_files, editable = uv_run_with(args)
+            if specs or req_files or editable:
+                seen = True
+                pypi_specs(specs, found, skipped)
+                from_requirements(None if uv_dir else base, req_files, found, skipped)
+                skipped.extend(("PyPI", x, "editable package, not checked") for x in editable)
+        elif prog == "bun" and sub in ("install", "i") and not package_args(args):
+            seen = True
+            from_bun_lock(base, args, found, skipped)
         elif prog in ("npm", "pnpm", "bun") and sub in ("install", "i", "add", "in", "a"):
             seen = True
             npm_specs(args, found, skipped)
@@ -1749,8 +2232,12 @@ def install_targets(command: str, cwd: Optional[str] = None,
             seen = True
             pypi_specs([uvx_to_pip(x) for x in args[1:]], found, skipped)
         if versionless is not None:
-            versionless.extend(Versionless(prog, sub, base, args, env, eco, name)
-                               for eco, name, why in skipped[before:] if why == "no exact version")
+            # A name of "" stands for everything the command installs: unpinned requirement
+            # lines, or a lockfile an update rewrites.
+            versionless.extend(Versionless(prog, sub, base, args, env, eco, name if why == "no exact version" else "")
+                               for eco, name, why in skipped[before:]
+                               if why in ("no exact version", UPDATE_NOTE) or
+                               why.endswith("line(s) without an exact version"))
     unique = list(dict.fromkeys(found))
     return unique, list(dict.fromkeys(skipped)), seen
 
@@ -1966,7 +2453,8 @@ def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
         context = ("CyberDetails install guard did not check everything: " + "; ".join(notes)
                    + ". An unchecked package is not a clean result; `cdgate scan` on the lockfile "
                      "checks the full dependency tree.")
-        if any(why == "no exact version" for _, _, why in skipped):
+        if any(why == "no exact version" or why.endswith("line(s) without an exact version")
+               for _, _, why in skipped):
             context += " A package without an exact version is checked right after the install, at the version it got."
     if blocked:
         reason = ("CyberDetails blocked this install. " + " | ".join(listed(blocked))
@@ -1999,9 +2487,10 @@ class Versionless(NamedTuple):
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-# Output lines measured in disposable containers (2026-12-11): pip 24, uv 0.9.9, poetry 2.1.3,
-# pipx, pnpm 9.15, yarn 1.22, bun 1.1. Each lists packages this install put in place.
-PIP_INSTALLED = re.compile(r"^Successfully installed (.+)$")
+# Output lines measured in disposable containers: pip 24, uv 0.9.9, poetry 2.1.3, pipx, pnpm 9.15,
+# yarn 1.22, bun 1.1 (2026-12-11); go 1.27, cargo 1.100, gem 3.5 (Ruby 3.3), composer 2 (2026-12-13).
+# Each lists packages this install put in place.
+PIP_INSTALLED = re.compile(r"^Successfully installed (.+)$")  # gem writes the same words, one gem per line
 PIP_SATISFIED = re.compile(r"^Requirement already satisfied: ([A-Za-z0-9][A-Za-z0-9._-]*) in .* \(([^\s()]+)\)$")
 UV_INSTALLED = re.compile(r"^ \+ ([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s]+)$")
 POETRY_INSTALLED = re.compile(r"^\s*- (?:Installing|Updating|Downgrading) ([A-Za-z0-9][A-Za-z0-9._-]*) "
@@ -2010,6 +2499,12 @@ PIPX_INSTALLED = re.compile(r"^\s*installed package ([A-Za-z0-9][A-Za-z0-9._-]*)
 PNPM_ADDED = re.compile(r"^\+ ((?:@[^/\s]+/)?[^@\s]+) ([^\s]+)(?: \(.*\))?$")
 YARN_ADDED = re.compile(r"^(?:info )?[\u2514\u251c]\u2500 ((?:@[^/\s]+/)?[^@\s]+)@([^\s]+)$")
 BUN_ADDED = re.compile(r"^installed ((?:@[^/\s]+/)?[^@\s]+)@([^\s]+)")
+GO_GOT = re.compile(r"^go: (?:added|upgraded|downgraded) ([^\s]+) (?:v[^\s]+ => )?(v[^\s]+)$")
+CARGO_LOCKED = re.compile(r"^\s+(?:Adding|Updating|Downgrading) ([A-Za-z][A-Za-z0-9_-]*) v([^\s]+)(?: -> v([^\s]+))?$")
+CARGO_INSTALLED = re.compile(r"^\s*(?:(?:Installed|Ignored) package `|Replaced package `[^`]*` with `)"
+                             r"([A-Za-z][A-Za-z0-9_-]*) v([^\s`]+)`")
+COMPOSER_LOCKED = re.compile(r"^\s*- (?:Locking|Installing|Upgrading|Downgrading) ([^\s()]+) "
+                             r"\((?:[^()]* => )?([^\s()]+)\)")
 NPM_LOCATION_POST = NPM_LOCATION_FLAGS | {"-g", "--global", "--location"}
 
 
@@ -2018,56 +2513,127 @@ def canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def same_package(eco: str, wanted: str, got: str) -> bool:
+    """Whether `got` (from a lockfile or the tool's output) is the package the command named."""
+    if eco == "PyPI":
+        return canonical(wanted) == canonical(got)
+    if eco == "crates.io":  # crates.io: case and -/_ do not tell two crates apart
+        return wanted.lower().replace("-", "_") == got.lower().replace("-", "_")
+    if eco == "Go":  # `go get example.com/m/sub` names a package of module example.com/m
+        return wanted == got or wanted.startswith(got + "/")
+    if eco == "Packagist":
+        return wanted.lower() == got.lower()
+    return wanted == got
+
+
+def gem_token(token: str) -> Optional[Tuple[str, str]]:
+    """`nokogiri-1.19.7-aarch64-linux-gnu` -> (nokogiri, 1.19.7): the first dash-separated part
+    that is a version ends the name; a platform may follow it."""
+    parts = token.split("-")
+    for i in range(1, len(parts)):
+        if GEM_EXACT.match(parts[i]):
+            name = "-".join(parts[:i])
+            return (name, parts[i]) if GEM_NAME.match(name) else None
+    return None
+
+
 def installed_from_output(output: str) -> Tuple[List[Package], List[Package]]:
     """(packages the output says were installed, packages it says were already there)."""
     new: List[Package] = []
     present: List[Package] = []
+    valid = {"PyPI": lambda n, v: PYPI_NAME.match(n) and PYPI_EXACT.match(v),
+             "npm": lambda n, v: NPM_NAME.match(n) and NPM_EXACT.match(v),
+             "Go": lambda n, v: GO_MODULE.match(n) and GO_EXACT.match(v),
+             "crates.io": lambda n, v: CRATE_NAME.match(n) and SEMVER_EXACT.match(v),
+             "Packagist": lambda n, v: COMPOSER_NAME.match(n) and COMPOSER_EXACT.match(v)}
     for line in go_lines(ANSI.sub("", output)):
         m = PIP_INSTALLED.match(line)
         if m:
-            for token in m.group(1).split():
+            tokens = m.group(1).split()
+            for token in tokens:
                 name, _, version = token.rpartition("-")
-                if PYPI_NAME.match(name) and PYPI_EXACT.match(version):
+                if valid["PyPI"](name, version):
                     new.append(("PyPI", name, version))
+            gem = gem_token(tokens[0]) if len(tokens) == 1 else None
+            if gem:
+                new.append(("RubyGems",) + gem)
             continue
         m = PIP_SATISFIED.match(line)
         if m:
             present.append(("PyPI", m.group(1), m.group(2)))
             continue
         for rx, eco in ((UV_INSTALLED, "PyPI"), (POETRY_INSTALLED, "PyPI"), (PIPX_INSTALLED, "PyPI"),
-                        (PNPM_ADDED, "npm"), (YARN_ADDED, "npm"), (BUN_ADDED, "npm")):
+                        (PNPM_ADDED, "npm"), (YARN_ADDED, "npm"), (BUN_ADDED, "npm"), (GO_GOT, "Go"),
+                        (CARGO_LOCKED, "crates.io"), (CARGO_INSTALLED, "crates.io"), (COMPOSER_LOCKED, "Packagist")):
             m = rx.match(line)
             if m is None:
                 continue
-            name, version = m.group(1), m.group(2)
-            ok = (PYPI_NAME.match(name) and PYPI_EXACT.match(version)) if eco == "PyPI" else \
-                (NPM_NAME.match(name) and NPM_EXACT.match(version))
-            if ok:
+            name, version = m.group(1), (m.group(3) if rx is CARGO_LOCKED and m.group(3) else m.group(2))
+            if valid[eco](name, version):
                 new.append((eco, name, version.lstrip("v") if eco == "npm" else version))
             break
     return new, present
 
 
 def locked_versions(v: Versionless) -> Optional[List[Package]]:
-    """Every version of the named package in the project's lockfile after the install; None
-    when no lockfile applies (another directory, a global install, no lockfile)."""
+    """The named package's versions (every package when no name is given) in the project's
+    lockfile after the install; None when no lockfile applies (another directory, a global
+    install, no lockfile)."""
     if v.base is None:
         return None
     flags = {a.split("=", 1)[0] for a in v.args}
+
+    def mine(pkgs: Optional[List[Package]]) -> Optional[List[Package]]:
+        if pkgs is None:
+            return None
+        hits = [p for p in pkgs if not v.name or same_package(v.eco, v.name, p[1])]
+        if v.eco == "Go" and v.name and hits:  # the longest module path is the one that holds the package
+            longest = max(len(p[1]) for p in hits)
+            hits = [p for p in hits if len(p[1]) == longest]
+        return hits
+
     if v.eco == "npm":
         if flags & NPM_LOCATION_POST or (v.prog == "pnpm" and flags & PNPM_LOCATION_FLAGS) or \
                 (v.prog == "yarn" and (flags & YARN_LOCATION_FLAGS or v.sub == "global")):
             return None
+        if v.prog == "bun":
+            if flags & BUN_LOCATION_FLAGS:
+                return None
+            data, _ = read_local_bytes(v.base, "bun.lock")
+            result = bun_lock_packages(data, True) if data is not None else None
+            return None if result is None else mine(result[0])
         files = {"npm": ("npm-shrinkwrap.json", "package-lock.json"), "pnpm": ("pnpm-lock.yaml",),
                  "yarn": ("yarn.lock",)}.get(v.prog, ())
         for name in files:
             text, _ = read_local(v.base, name)
             if text is None:
                 continue
-            pkgs = (npm_lock_packages(text, True) if v.prog == "npm" else
-                    pnpm_lock_packages(text, True) if v.prog == "pnpm" else yarn_lock_packages(text))
-            return None if pkgs is None else [p for p in pkgs if p[1] == v.name]
+            return mine(npm_lock_packages(text, True) if v.prog == "npm" else
+                        pnpm_lock_packages(text, True) if v.prog == "pnpm" else yarn_lock_packages(text))
         return None
+    if (v.prog, v.sub) == ("cargo", "add"):
+        if "--manifest-path" in flags:
+            return None
+        text, _ = read_local(v.base, "Cargo.lock")
+        return None if text is None else mine(cargo_lock_packages(text)[0])
+    if (v.prog, v.sub) == ("go", "get"):
+        if flags & {"-C", "-modfile"} or "-modfile" in v.env.get("GOFLAGS", ""):
+            return None
+        text, _ = read_local(v.base, "go.mod")
+        return None if text is None else mine(go_mod_packages(text))
+    if v.prog == "composer":  # `require` and the update forms
+        if composer_elsewhere(v.base, v.args, v.env) or "--no-update" in flags:
+            return None
+        text, _ = read_local(v.base, "composer.lock")
+        dev = v.sub == "require" or ("--no-dev" not in flags and v.env.get("COMPOSER_NO_DEV") != "1")
+        result = composer_lock_packages(text, dev) if text is not None else None
+        return None if result is None else mine(result[0])
+    if v.prog == "bundle":
+        if bundle_elsewhere(v.base, v.args, v.env, bundle_config(v.base)):
+            return None
+        text, _ = read_local(v.base, "Gemfile.lock")
+        result = gemfile_lock_packages(text) if text is not None else None
+        return None if result is None else mine(result[0])
     readers = {("uv", "add"): ("uv.lock", lambda t: (uv_lock_packages(t, True) or (None,))[0]),
                ("poetry", "add"): ("poetry.lock", poetry_lock_packages),
                ("pipenv", "install"): ("Pipfile.lock", lambda t: (pipfile_lock_packages(t, True) or (None,))[0])}
@@ -2076,8 +2642,7 @@ def locked_versions(v: Versionless) -> Optional[List[Package]]:
             any(poetry_option(a)[0] == "location" for a in v.args if v.prog == "poetry"):
         return None
     text, _ = read_local(v.base, entry[0])
-    pkgs = entry[1](text) if text is not None else None
-    return None if pkgs is None else [p for p in pkgs if canonical(p[1]) == canonical(v.name)]
+    return mine(entry[1](text)) if text is not None else None
 
 
 def after_install(command: str, cwd: Optional[str], output: str, event: str) -> Optional[dict]:
@@ -2086,16 +2651,20 @@ def after_install(command: str, cwd: Optional[str], output: str, event: str) -> 
     checked_before, _, seen = install_targets(command, cwd, versionless)
     if not seen or not versionless:
         return None
+    ecosystems = {v.eco for v in versionless}  # `Successfully installed x-1.0` is pip's and gem's line
     new, present = installed_from_output(output)
+    new = [p for p in new if p[0] in ecosystems]
+    present = [p for p in present if p[0] in ecosystems]
     found: List[Package] = list(new)
     notes: List[str] = []
     for v in versionless:
-        mine = [p for p in new + present if p[0] == v.eco and
-                (canonical(p[1]) == canonical(v.name) if v.eco == "PyPI" else p[1] == v.name)]
+        mine = [p for p in new + present if p[0] == v.eco and (not v.name or same_package(v.eco, v.name, p[1]))]
         locked = locked_versions(v) or []
         if not mine and not locked:
             notes.append(f"{v.name} ({v.eco}): the installed version could not be determined "
-                         "(no lockfile here and no version in the output), not checked")
+                         "(no lockfile here and no version in the output), not checked" if v.name else
+                         f"{v.eco}: the versions this command installed could not be determined "
+                         "(no lockfile here and no versions in the output), not checked")
         found += mine + locked
     found = [p for p in dict.fromkeys(found) if p not in set(checked_before)]
     blocked, high = check(found, notes) if found else ([], [])

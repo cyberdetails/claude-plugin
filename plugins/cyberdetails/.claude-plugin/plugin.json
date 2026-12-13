@@ -1,7 +1,7 @@
 {
   "name": "cyberdetails",
-  "version": "0.7.1",
-  "description": "Stops Claude from installing a package version with a known-exploited vulnerability, and looks up vulnerabilities with the public CyberDetails database.",
+  "version": "0.8.0",
+  "description": "Stops Claude from installing a package version with a known-exploited vulnerability, checks the project's dependencies on request, and looks up vulnerabilities with the public CyberDetails database.",
   "author": {
     "name": "CyberDetails",
     "email": "contact@cyberdetails.org",
