@@ -47,7 +47,7 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 KEY_ENV = "CLAUDE_PLUGIN_OPTION_API_KEY"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
@@ -2313,6 +2313,11 @@ def query(base: str, packages: List[Package], timeout: float = TIMEOUT_SECONDS) 
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise limit_error(exc, "CD-API-KEY" in h) from None
+        if exc.code == 401 and "CD-API-KEY" in h:  # the key is wrong; the next batches would be refused too
+            raise CheckError("the API key in the api_key option was refused",
+                             "CyberDetails: the API refused the key in the plugin's api_key option (HTTP 401), so "
+                             "installs are not checked. Tell the user to correct it with `claude plugin configure "
+                             f"cdguard@cyberdetails`, or to write to {CONTACT} for a new one.") from None
         raise CheckError(f"the CyberDetails API answered HTTP {exc.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise CheckError("the CyberDetails API could not be reached") from None

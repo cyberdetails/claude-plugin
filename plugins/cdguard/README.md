@@ -160,7 +160,9 @@ was not checked, so a missing check is never reported as a clean one.
   e-mail at contact@cyberdetails.org). Claude Code asks for it when the plugin
   is enabled, or later with `claude plugin configure cdguard@cyberdetails`, and
   keeps it in its credential store; the hook reads nothing else from your
-  environment for it. The key is never printed. When the hourly limit is
+  environment for it. The key is never printed, and a key the API refuses is
+  reported as such. An empty value is not saved: to remove a key, uninstall and
+  reinstall the plugin. When the hourly limit is
   reached, installs run unchecked and Claude is told so, how long until the next
   check, and how to get a key.
 - `CD_API_URL` (optional, for development): another API base URL. HTTPS only,

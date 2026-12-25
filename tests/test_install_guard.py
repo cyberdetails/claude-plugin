@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -1684,6 +1685,36 @@ class ConfigTests(unittest.TestCase):
                     g.api_base()
                 else:
                     self.assertRaises(g.CheckError, g.api_base)
+
+    def test_refused_key_is_named_once_and_stops_the_batches(self):
+        calls = []
+
+        def refuse(req, timeout):
+            calls.append(req)
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", None, None)
+
+        pkgs = [("npm", f"p{i}", "1.0.0") for i in range(700)]  # two batches
+        with mock.patch.dict(os.environ, {g.KEY_ENV: "CD-testkeynotreal123"}), \
+                mock.patch.object(g.urllib.request, "urlopen", refuse):
+            notes = []
+            self.assertEqual(g.check(pkgs, notes), ([], []))
+        self.assertEqual(len(calls), 1)
+        self.assertIn("p0@1.0.0 (npm): not checked, the API key in the api_key option was refused", notes)
+        advice = [n for n in notes if "refused the key" in n]
+        self.assertEqual(len(advice), 1)
+        self.assertIn("claude plugin configure cdguard@cyberdetails", advice[0])
+        self.assertFalse(any("CD-testkeynotreal123" in n for n in notes))
+
+    def test_401_without_a_key_stays_generic(self):
+        def refuse(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", None, None)
+
+        env = {k: v for k, v in os.environ.items() if k != g.KEY_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(g.urllib.request, "urlopen", refuse):
+            notes = []
+            g.check([("npm", "a", "1.0.0")], notes)
+        self.assertIn("a@1.0.0 (npm): not checked, the CyberDetails API answered HTTP 401", notes)
+        self.assertFalse(any("api_key" in n for n in notes))
 
     def test_invalid_key_is_refused_without_echo(self):
         with mock.patch.dict(os.environ, {g.KEY_ENV: "bad key\n"}):
