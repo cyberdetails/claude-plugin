@@ -1063,6 +1063,16 @@ class LockfileTests(unittest.TestCase):
             self.assertEqual(self.targets("bundle --version")[2], False)
             self.assertEqual(self.targets("bundle exec rake")[2], False)
 
+    def test_credentials_in_the_environment_and_bundle_config_are_not_read(self):
+        secrets = {"COMPOSER_AUTH": '{"github-oauth":{"github.com":"x"}}', "UV_PUBLISH_TOKEN": "x",
+                   "UV_INDEX_PRIVATE_PASSWORD": "x", "BUNDLE_GEMS__EXAMPLE__COM": "user:pass", "PIPENV_PYPI_MIRROR": "x"}
+        with mock.patch.dict(os.environ, {**secrets, "COMPOSER": "x.json", "UV_FROZEN": "1"}):
+            env = g.tool_env({"BUNDLE_RUBYGEMS__PKG__GITHUB__COM": "user:token", "BUNDLE_FROZEN": "true"})
+        self.assertEqual(env, {"COMPOSER": "x.json", "UV_FROZEN": "1", "BUNDLE_FROZEN": "true"})
+        self.write(".bundle/config", '---\nBUNDLE_GEMS__EXAMPLE__COM: "user:pass"\nBUNDLE_FROZEN: "true"\n')
+        with mock.patch.dict(os.environ, {"HOME": self.cwd}):
+            self.assertEqual(g.bundle_config(self.cwd), 'BUNDLE_FROZEN: "true"\nBUNDLE_FROZEN: "true"\n')
+
     def test_pipenv_composer_bundle_problems_are_reported(self):
         def only(command, want):
             with self.subTest(command=command):

@@ -47,7 +47,7 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 KEY_ENV = "CLAUDE_PLUGIN_OPTION_API_KEY"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
@@ -127,8 +127,17 @@ UV_PART_FLAGS = {"--no-dev", "--only-dev", "--no-group", "--no-default-groups", 
                  "--no-install-package", "--no-extra"}
 UV_PART_ENV = {"UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS"}
 UV_SHORT_VALUE = "pifCP"  # short options of `uv sync` that take a value (-P is --upgrade-package)
-# Environment read for these tools' decisions (the rest of the environment is never looked at).
-ENV_PREFIXES = ("UV_", "PIPENV_", "COMPOSER", "BUNDLE_", "GOFLAGS")
+# The only environment variables read for these tools' decisions, by exact name: the rest of the
+# environment is never looked at (COMPOSER_AUTH, UV_PUBLISH_TOKEN, BUNDLE_<HOST> hold credentials).
+ENV_NAMES = frozenset({
+    "UV_PROJECT", "UV_WORKING_DIRECTORY", "UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS", "UV_LOCKED", "UV_FROZEN",
+    "PIPENV_PIPFILE", "PIPENV_SKIP_LOCK", "PIPENV_CATEGORIES", "PIPENV_DEV", "PIPENV_DEPLOY", "PIPENV_IGNORE_PIPFILE",
+    "COMPOSER", "COMPOSER_NO_DEV",
+    "BUNDLE_GEMFILE", "BUNDLE_APP_CONFIG", "BUNDLE_WITHOUT", "BUNDLE_FROZEN", "BUNDLE_DEPLOYMENT",
+    "GOFLAGS",
+})
+# The bundler settings read from .bundle/config; its other lines (gem server credentials) are dropped.
+BUNDLE_CONFIG_LINE = re.compile(r"^BUNDLE_(?:GEMFILE|FROZEN|DEPLOYMENT):.*$", re.MULTILINE)
 # pipenv (click, measured with 2024.4.1): no abbreviations; unknown flags become package names.
 PIPENV_VALUE_FLAGS = {"-e", "--editable", "-r", "--requirements", "-i", "--index", "--categories",
                       "--extra-pip-args", "--python", "--pypi-mirror"}
@@ -2003,12 +2012,19 @@ def from_bun_lock(base: Optional[str], args: List[str], found: List[Package], sk
 
 
 def bundle_config(base: str) -> str:
-    """The project's and the user's bundler settings, read here only."""
-    text = ""
+    """The project's and the user's bundler settings this hook reads (BUNDLE_CONFIG_LINE), nothing else."""
+    lines: List[str] = []
     for path in (os.path.join(base, ".bundle", "config"), os.path.join(os.path.expanduser("~"), ".bundle", "config")):
         t, _ = read_local("/", path)
-        text += (t or "") + "\n"
-    return text
+        lines.extend(m.group(0) for m in BUNDLE_CONFIG_LINE.finditer(t or ""))
+    return "\n".join(lines) + "\n"
+
+
+def tool_env(set_here: Dict[str, str]) -> Dict[str, str]:
+    """ENV_NAMES from the hook's environment and from assignments earlier in the command line."""
+    env = {k: os.environ[k] for k in ENV_NAMES if k in os.environ}
+    env.update((k, v) for k, v in set_here.items() if k in ENV_NAMES)
+    return env
 
 
 def bundle_elsewhere(base: Optional[str], args: List[str], env: Dict[str, str], config: str) -> str:
@@ -2107,8 +2123,7 @@ def install_targets(command: str, cwd: Optional[str] = None,
             shell_vars.update(assigned)
             shell_vars.update(t.split("=", 1) for t in tokens[1:] if ASSIGNMENT.match(t))
             continue
-        env = {k: v for k, v in os.environ.items() if k.startswith(ENV_PREFIXES)}
-        env.update((k, v) for k, v in {**shell_vars, **assigned}.items() if k.startswith(ENV_PREFIXES))
+        env = tool_env({**shell_vars, **assigned})
         prog = os.path.basename(tokens[0])
         rest = tokens[1:]
         if prog in CHDIR:
