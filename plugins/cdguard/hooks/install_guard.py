@@ -47,7 +47,7 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 KEY_ENV = "CLAUDE_PLUGIN_OPTION_API_KEY"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail

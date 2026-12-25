@@ -60,9 +60,9 @@ Offer to make the upgrades, one ecosystem at a time, and to rerun the scan after
 The install guard checks each upgrade as it is installed.
 
 If cdgate reports `HTTP 429`, the hourly limit for this IP address is used up (cdgate
-has already waited and retried): the user can try again later. A free API key, set
-as `CD_API_KEY`, is counted on its own; it is requested by e-mail at
-contact@cyberdetails.org.
+has already waited and retried): the user can try again later. A free API key with
+its own, higher limit is requested by e-mail at contact@cyberdetails.org; how cdgate
+takes it is in cdgate's own README. Do not look for a key on the machine.
 
 ## Rules
 
