@@ -155,9 +155,12 @@ was not checked, so a missing check is never reported as a clean one.
 ## Requirements and settings
 
 - Python 3.9 or newer (`python3`). No packages to install.
-- `CD_API_KEY` (optional): a free key gives a higher hourly limit than the
-  anonymous 100 checks per hour per IP address (ask by e-mail at
-  contact@cyberdetails.org). The key is never printed. When the hourly limit is
+- API key (optional), the plugin's `api_key` option: a free key gives a higher
+  hourly limit than the anonymous 100 checks per hour per IP address (ask by
+  e-mail at contact@cyberdetails.org). Claude Code asks for it when the plugin
+  is enabled, or later with `claude plugin configure cdguard@cyberdetails`, and
+  keeps it in its credential store; the hook reads nothing else from your
+  environment for it. The key is never printed. When the hourly limit is
   reached, installs run unchecked and Claude is told so, how long until the next
   check, and how to get a key.
 - `CD_API_URL` (optional, for development): another API base URL. HTTPS only,
@@ -172,6 +175,8 @@ claude --plugin-dir /path/to/claude-code
 Then ask Claude to run `npm install lodash@4.17.20` in a scratch folder.
 
 ## Tests
+
+The tests are kept out of the installed plugin. From the repository root:
 
 ```
 python3 -m unittest discover -s tests

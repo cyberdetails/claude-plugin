@@ -47,7 +47,8 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
+KEY_ENV = "CLAUDE_PLUGIN_OPTION_API_KEY"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
 QUERY_PATH = "/api/v1/sca/query"
@@ -2262,12 +2263,13 @@ def limit_error(exc: urllib.error.HTTPError, keyed: bool) -> CheckError:
         when = f" The next check is possible in about {minutes} minute{'s' if minutes != 1 else ''}."
     if keyed:
         return CheckError("the hourly limit of this API key was reached",
-                          "CyberDetails: the hourly limit of the API key in CD_API_KEY was reached, so installs "
+                          "CyberDetails: the hourly limit of the API key in the api_key option was reached, so installs "
                           "are not checked until it frees up." + when + " Tell the user.")
     return CheckError("the hourly check limit for this IP address was reached",
                       "CyberDetails: the anonymous hourly limit for this IP address was reached, so installs are "
                       "not checked until it frees up." + when + f" A free API key has its own, higher limit: "
-                      f"write to {CONTACT} to ask for one, then set it as the CD_API_KEY environment variable. "
+                      f"write to {CONTACT} to ask for one, then set it in the plugin's api_key option "
+                      "(`claude plugin configure cdguard@cyberdetails`). "
                       "Tell the user.")
 
 
@@ -2291,10 +2293,11 @@ def api_base() -> str:
 def headers() -> Dict[str, str]:
     h = {"Content-Type": "application/json", "Accept": "application/json",
          "User-Agent": f"cdguard/{VERSION}"}
-    key = os.environ.get("CD_API_KEY", "").strip()
+    # The plugin's api_key option (userConfig, sensitive): Claude Code exports it to the hook.
+    key = os.environ.get(KEY_ENV, "").strip()
     if key:
         if len(key) > 200 or any(ord(c) < 0x21 or ord(c) > 0x7e for c in key):
-            raise CheckError("CD_API_KEY is not a valid key (value not shown)")
+            raise CheckError("the api_key option is not a valid key (value not shown)")
         h["CD-API-KEY"] = key
     return h
 

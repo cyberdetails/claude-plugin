@@ -10,7 +10,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-HOOK = Path(__file__).resolve().parents[1] / "hooks" / "install_guard.py"
+# Source tree: claude-code/tests -> claude-code/hooks. Exported repository: tests/ at the root,
+# the plugin in plugins/cdguard (tests are kept out of the plugin folder that users install).
+HOOK = next(p for p in (Path(__file__).resolve().parents[1] / "hooks" / "install_guard.py",
+                        Path(__file__).resolve().parents[1] / "plugins" / "cdguard" / "hooks" / "install_guard.py")
+            if p.is_file())
 sys.path.insert(0, str(HOOK.parent))
 import install_guard as g  # noqa: E402
 
@@ -1479,10 +1483,10 @@ class RateLimitTests(unittest.TestCase):
         return f"http://127.0.0.1:{server.server_port}"
 
     def context(self, url, packages, key=None):
-        env = {"CD_API_URL": url, **({"CD_API_KEY": key} if key else {})}
+        env = {"CD_API_URL": url, **({g.KEY_ENV: key} if key else {})}
         with mock.patch.dict(os.environ, env, clear=False):
             if not key:
-                os.environ.pop("CD_API_KEY", None)
+                os.environ.pop(g.KEY_ENV, None)
             notes = []
             blocked, high = g.check(packages, notes)
         self.assertEqual((blocked, high), ([], []))
@@ -1498,12 +1502,12 @@ class RateLimitTests(unittest.TestCase):
         self.assertEqual(len(advice), 1)
         self.assertIn("about 36 minutes", advice[0])
         self.assertIn("write to contact@cyberdetails.org", advice[0])
-        self.assertIn("CD_API_KEY", advice[0])
+        self.assertIn("api_key option", advice[0])
 
     def test_key_limit_and_odd_retry_after(self):
         notes = self.context(self.serve("60"), [("npm", "a", "1.0.0")], key="CD-testkeynotreal123")
         self.assertIn("a@1.0.0 (npm): not checked, the hourly limit of this API key was reached", notes)
-        self.assertTrue(any("API key in CD_API_KEY was reached" in n and "about 1 minute." in n for n in notes))
+        self.assertTrue(any("API key in the api_key option was reached" in n and "about 1 minute." in n for n in notes))
         self.assertFalse(any("contact@" in n for n in notes))
         self.assertFalse(any("CD-testkeynotreal123" in n for n in notes))
         for value in (None, "Wed, 21 Oct 2026 07:28:00 GMT", "-5", "99999999"):
@@ -1682,7 +1686,7 @@ class ConfigTests(unittest.TestCase):
                     self.assertRaises(g.CheckError, g.api_base)
 
     def test_invalid_key_is_refused_without_echo(self):
-        with mock.patch.dict(os.environ, {"CD_API_KEY": "bad key\n"}):
+        with mock.patch.dict(os.environ, {g.KEY_ENV: "bad key\n"}):
             with self.assertRaises(g.CheckError) as ctx:
                 g.headers()
         self.assertNotIn("bad key", str(ctx.exception))
@@ -1719,7 +1723,7 @@ class EndToEndTests(unittest.TestCase):
         self.server.server_close()
 
     def run_hook(self, event, env_extra=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("CD_API_KEY", "CD_API_URL")}
+        env = {k: v for k, v in os.environ.items() if k not in (g.KEY_ENV, "CD_API_URL")}
         env["CD_API_URL"] = f"http://127.0.0.1:{self.server.server_port}"
         env.update(env_extra or {})
         return subprocess.run([sys.executable, "-I", str(HOOK)], input=json.dumps(event), text=True,
@@ -1728,7 +1732,7 @@ class EndToEndTests(unittest.TestCase):
     def test_only_ecosystem_name_version_leave_the_machine(self):
         event = {"tool_name": "Bash", "cwd": "/home/secret-project", "session_id": "s",
                  "tool_input": {"command": "cd /home/secret-project && npm install lodash@4.17.20"}}
-        p = self.run_hook(event, {"CD_API_KEY": "test-key-not-a-secret"})
+        p = self.run_hook(event, {g.KEY_ENV: "test-key-not-a-secret"})
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")

@@ -31,4 +31,4 @@ jobs:
             python -m json.tool "$f" > /dev/null
           done
       - name: unittest
-        run: python -m unittest discover -s plugins/cdguard/tests
+        run: python -m unittest discover -s tests

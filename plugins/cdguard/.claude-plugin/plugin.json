@@ -1,6 +1,6 @@
 {
   "name": "cdguard",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Stops Claude from installing a package version with a known-exploited vulnerability, checks the project's dependencies on request, and looks up vulnerabilities with the public CyberDetails database.",
   "author": {
     "name": "CyberDetails",
@@ -8,8 +8,11 @@
     "url": "https://cyberdetails.org"
   },
   "homepage": "https://cyberdetails.org/mcp-guide",
+  "documentationUrl": "https://github.com/cyberdetails/claude-plugin/tree/main/plugins/cdguard#readme",
+  "supportUrl": "https://github.com/cyberdetails/claude-plugin/issues",
   "privacyPolicyUrl": "https://cyberdetails.org/privacy",
   "license": "Apache-2.0",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": [
     "security",
     "vulnerabilities",
@@ -19,5 +22,13 @@
     "supply-chain",
     "pretooluse",
     "mcp"
-  ]
+  ],
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "CyberDetails API key (optional)",
+      "description": "Leave empty to use the anonymous limit of 100 checks per hour per IP address. A free key has its own, higher limit; ask at contact@cyberdetails.org.",
+      "sensitive": true
+    }
+  }
 }

@@ -30,7 +30,7 @@ and start Claude Code again. If it then says the plugin is not cached, run
 ## Tests
 
 ```
-python3 -m unittest discover -s plugins/cdguard/tests
+python3 -m unittest discover -s tests
 ```
 
 ## License
