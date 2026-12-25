@@ -23,14 +23,9 @@ On older versions:
 ```
 
 Until version 0.9.0 the plugin was named `cyberdetails`. An install under that
-name keeps working and updates to this plugin. To switch to the new name
-(do not keep both, or every install is checked twice):
-
-```
-/plugin uninstall cyberdetails@cyberdetails
-/plugin marketplace update cyberdetails
-/plugin install cdguard@cyberdetails
-```
+name becomes `cdguard` by itself: run `/plugin marketplace update cyberdetails`
+and start Claude Code again. If it then says the plugin is not cached, run
+`/reload-plugins`.
 
 ## Tests
 
