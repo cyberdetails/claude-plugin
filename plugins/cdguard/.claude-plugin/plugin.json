@@ -1,6 +1,6 @@
 {
   "name": "cdguard",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "description": "Stops Claude from installing a package version with a known-exploited vulnerability, checks the project's dependencies on request, and looks up vulnerabilities with the public CyberDetails database.",
   "author": {
     "name": "CyberDetails",
@@ -22,13 +22,5 @@
     "supply-chain",
     "pretooluse",
     "mcp"
-  ],
-  "userConfig": {
-    "api_key": {
-      "type": "string",
-      "title": "CyberDetails API key (optional)",
-      "description": "Leave empty to use the anonymous limit of 100 checks per hour per IP address. A free key has its own, higher limit; ask at contact@cyberdetails.org.",
-      "sensitive": true
-    }
-  }
+  ]
 }

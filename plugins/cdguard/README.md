@@ -155,16 +155,9 @@ was not checked, so a missing check is never reported as a clean one.
 ## Requirements and settings
 
 - Python 3.9 or newer (`python3`). No packages to install.
-- API key (optional), the plugin's `api_key` option: a free key gives a higher
-  hourly limit than the anonymous 100 checks per hour per IP address (ask by
-  e-mail at contact@cyberdetails.org). Claude Code asks for it when the plugin
-  is enabled, or later with `claude plugin configure cdguard@cyberdetails`, and
-  keeps it in its credential store; the hook reads nothing else from your
-  environment for it. The key is never printed, and a key the API refuses is
-  reported as such. An empty value is not saved: to remove a key, uninstall and
-  reinstall the plugin. When the hourly limit is
-  reached, installs run unchecked and Claude is told so, how long until the next
-  check, and how to get a key.
+- No account and no API key: the hook sends no credential. The API allows 100
+  checks per hour per IP address; when that is reached, installs run unchecked
+  and Claude is told so and how long until the next check.
 - `CD_API_URL` (optional, for development): another API base URL. HTTPS only,
   plain HTTP only to localhost.
 

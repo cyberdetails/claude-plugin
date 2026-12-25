@@ -47,10 +47,8 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.9.6"
-KEY_ENV = "CLAUDE_PLUGIN_OPTION_API_KEY"
+VERSION = "0.9.7"
 DEFAULT_API = "https://cyberdetails.org"
-CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
 QUERY_PATH = "/api/v1/sca/query"
 TIMEOUT_SECONDS = 8
 DEADLINE_SECONDS = 12            # hooks.json gives the hook 15 s; all requests together stay under it
@@ -2290,23 +2288,16 @@ class CheckError(Exception):
         self.advice = advice
 
 
-def limit_error(exc: urllib.error.HTTPError, keyed: bool) -> CheckError:
+def limit_error(exc: urllib.error.HTTPError) -> CheckError:
     """HTTP 429: the hourly limit. The API's Retry-After says when the next slot frees."""
     wait = str(exc.headers.get("Retry-After") or "").strip() if exc.headers is not None else ""
     when = ""
     if wait.isascii() and wait.isdigit() and len(wait) <= 6:
         minutes = max(1, -(-int(wait) // 60))
         when = f" The next check is possible in about {minutes} minute{'s' if minutes != 1 else ''}."
-    if keyed:
-        return CheckError("the hourly limit of this API key was reached",
-                          "CyberDetails: the hourly limit of the API key in the api_key option was reached, so installs "
-                          "are not checked until it frees up." + when + " Tell the user.")
     return CheckError("the hourly check limit for this IP address was reached",
                       "CyberDetails: the anonymous hourly limit for this IP address was reached, so installs are "
-                      "not checked until it frees up." + when + f" A free API key has its own, higher limit: "
-                      f"write to {CONTACT} to ask for one, then set it in the plugin's api_key option "
-                      "(`claude plugin configure cdguard@cyberdetails`). "
-                      "Tell the user.")
+                      "not checked until it frees up." + when + " Tell the user.")
 
 
 def api_base() -> str:
@@ -2326,34 +2317,20 @@ def api_base() -> str:
     return f"{p.scheme}://{p.netloc}{p.path.rstrip('/')}"
 
 
-def headers() -> Dict[str, str]:
-    h = {"Content-Type": "application/json", "Accept": "application/json",
-         "User-Agent": f"cdguard/{VERSION}"}
-    # The plugin's api_key option (userConfig, sensitive): Claude Code exports it to the hook.
-    key = os.environ.get("CLAUDE_PLUGIN_OPTION_API_KEY", "").strip()  # KEY_ENV, written out
-    if key:
-        if len(key) > 200 or any(ord(c) < 0x21 or ord(c) > 0x7e for c in key):
-            raise CheckError("the api_key option is not a valid key (value not shown)")
-        h["CD-API-KEY"] = key
-    return h
+# Anonymous: the hook sends no credential (no API key option since 0.9.7).
+HEADERS = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": f"cdguard/{VERSION}"}
 
 
 def query(base: str, packages: List[Package], timeout: float = TIMEOUT_SECONDS) -> dict:
     body = json.dumps({"packages": [{"ecosystem": e, "name": n, "version": v} for e, n, v in packages],
                        "block_at": "known_exploited", "block_unknown": False}).encode("utf-8")
-    h = headers()
-    req = urllib.request.Request(base + QUERY_PATH, data=body, method="POST", headers=h)
+    req = urllib.request.Request(base + QUERY_PATH, data=body, method="POST", headers=HEADERS)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_RESPONSE_BYTES).decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
-            raise limit_error(exc, "CD-API-KEY" in h) from None
-        if exc.code == 401 and "CD-API-KEY" in h:  # the key is wrong; the next batches would be refused too
-            raise CheckError("the API key in the api_key option was refused",
-                             "CyberDetails: the API refused the key in the plugin's api_key option (HTTP 401), so "
-                             "installs are not checked. Tell the user to correct it with `claude plugin configure "
-                             f"cdguard@cyberdetails`, or to write to {CONTACT} for a new one.") from None
+            raise limit_error(exc) from None
         raise CheckError(f"the CyberDetails API answered HTTP {exc.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise CheckError("the CyberDetails API could not be reached") from None
