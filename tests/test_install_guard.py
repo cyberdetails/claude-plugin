@@ -1,6 +1,7 @@
 """Install guard tests: no network (a loopback stub stands in for the API)."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1069,6 +1070,12 @@ class LockfileTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {**secrets, "COMPOSER": "x.json", "UV_FROZEN": "1"}):
             env = g.tool_env({"BUNDLE_RUBYGEMS__PKG__GITHUB__COM": "user:token", "BUNDLE_FROZEN": "true"})
         self.assertEqual(env, {"COMPOSER": "x.json", "UV_FROZEN": "1", "BUNDLE_FROZEN": "true"})
+        # every environment read names its variable literally, and under the same key
+        source = HOOK.read_text()
+        reads = re.findall(r'os\.environ(?:\.get)?\(\s*"([A-Z_]+)"', source)
+        self.assertEqual(sorted(reads), sorted(g.ENV_NAMES | {"CD_API_URL", g.KEY_ENV}))
+        self.assertEqual(re.findall(r'"([A-Z_]+)": os\.environ\.get\("\1"\)', source), sorted(g.ENV_NAMES, key=reads.index))
+        self.assertNotRegex(source, r"os\.environ(?!\.get\(\")|os\.getenv")
         self.write(".bundle/config", '---\nBUNDLE_GEMS__EXAMPLE__COM: "user:pass"\nBUNDLE_FROZEN: "true"\n')
         with mock.patch.dict(os.environ, {"HOME": self.cwd}):
             self.assertEqual(g.bundle_config(self.cwd), 'BUNDLE_FROZEN: "true"\nBUNDLE_FROZEN: "true"\n')

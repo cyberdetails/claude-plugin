@@ -47,7 +47,7 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 KEY_ENV = "CLAUDE_PLUGIN_OPTION_API_KEY"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
@@ -127,15 +127,36 @@ UV_PART_FLAGS = {"--no-dev", "--only-dev", "--no-group", "--no-default-groups", 
                  "--no-install-package", "--no-extra"}
 UV_PART_ENV = {"UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS"}
 UV_SHORT_VALUE = "pifCP"  # short options of `uv sync` that take a value (-P is --upgrade-package)
-# The only environment variables read for these tools' decisions, by exact name: the rest of the
-# environment is never looked at (COMPOSER_AUTH, UV_PUBLISH_TOKEN, BUNDLE_<HOST> hold credentials).
-ENV_NAMES = frozenset({
-    "UV_PROJECT", "UV_WORKING_DIRECTORY", "UV_NO_DEV", "UV_NO_GROUP", "UV_NO_DEFAULT_GROUPS", "UV_LOCKED", "UV_FROZEN",
-    "PIPENV_PIPFILE", "PIPENV_SKIP_LOCK", "PIPENV_CATEGORIES", "PIPENV_DEV", "PIPENV_DEPLOY", "PIPENV_IGNORE_PIPFILE",
-    "COMPOSER", "COMPOSER_NO_DEV",
-    "BUNDLE_GEMFILE", "BUNDLE_APP_CONFIG", "BUNDLE_WITHOUT", "BUNDLE_FROZEN", "BUNDLE_DEPLOYMENT",
-    "GOFLAGS",
-})
+# The only environment variables read for these tools' decisions, each by its literal name (so a
+# reader can see which): the rest of the environment is never looked at (COMPOSER_AUTH,
+# UV_PUBLISH_TOKEN, BUNDLE_<HOST> hold credentials).
+def environ_settings() -> Dict[str, Optional[str]]:
+    return {
+        "UV_PROJECT": os.environ.get("UV_PROJECT"),
+        "UV_WORKING_DIRECTORY": os.environ.get("UV_WORKING_DIRECTORY"),
+        "UV_NO_DEV": os.environ.get("UV_NO_DEV"),
+        "UV_NO_GROUP": os.environ.get("UV_NO_GROUP"),
+        "UV_NO_DEFAULT_GROUPS": os.environ.get("UV_NO_DEFAULT_GROUPS"),
+        "UV_LOCKED": os.environ.get("UV_LOCKED"),
+        "UV_FROZEN": os.environ.get("UV_FROZEN"),
+        "PIPENV_PIPFILE": os.environ.get("PIPENV_PIPFILE"),
+        "PIPENV_SKIP_LOCK": os.environ.get("PIPENV_SKIP_LOCK"),
+        "PIPENV_CATEGORIES": os.environ.get("PIPENV_CATEGORIES"),
+        "PIPENV_DEV": os.environ.get("PIPENV_DEV"),
+        "PIPENV_DEPLOY": os.environ.get("PIPENV_DEPLOY"),
+        "PIPENV_IGNORE_PIPFILE": os.environ.get("PIPENV_IGNORE_PIPFILE"),
+        "COMPOSER": os.environ.get("COMPOSER"),
+        "COMPOSER_NO_DEV": os.environ.get("COMPOSER_NO_DEV"),
+        "BUNDLE_GEMFILE": os.environ.get("BUNDLE_GEMFILE"),
+        "BUNDLE_APP_CONFIG": os.environ.get("BUNDLE_APP_CONFIG"),
+        "BUNDLE_WITHOUT": os.environ.get("BUNDLE_WITHOUT"),
+        "BUNDLE_FROZEN": os.environ.get("BUNDLE_FROZEN"),
+        "BUNDLE_DEPLOYMENT": os.environ.get("BUNDLE_DEPLOYMENT"),
+        "GOFLAGS": os.environ.get("GOFLAGS"),
+    }
+
+
+ENV_NAMES = frozenset(environ_settings())
 # The bundler settings read from .bundle/config; its other lines (gem server credentials) are dropped.
 BUNDLE_CONFIG_LINE = re.compile(r"^BUNDLE_(?:GEMFILE|FROZEN|DEPLOYMENT):.*$", re.MULTILINE)
 # pipenv (click, measured with 2024.4.1): no abbreviations; unknown flags become package names.
@@ -2022,7 +2043,7 @@ def bundle_config(base: str) -> str:
 
 def tool_env(set_here: Dict[str, str]) -> Dict[str, str]:
     """ENV_NAMES from the hook's environment and from assignments earlier in the command line."""
-    env = {k: os.environ[k] for k in ENV_NAMES if k in os.environ}
+    env = {k: v for k, v in environ_settings().items() if v is not None}
     env.update((k, v) for k, v in set_here.items() if k in ENV_NAMES)
     return env
 
@@ -2309,7 +2330,7 @@ def headers() -> Dict[str, str]:
     h = {"Content-Type": "application/json", "Accept": "application/json",
          "User-Agent": f"cdguard/{VERSION}"}
     # The plugin's api_key option (userConfig, sensitive): Claude Code exports it to the hook.
-    key = os.environ.get(KEY_ENV, "").strip()
+    key = os.environ.get("CLAUDE_PLUGIN_OPTION_API_KEY", "").strip()  # KEY_ENV, written out
     if key:
         if len(key) > 200 or any(ord(c) < 0x21 or ord(c) > 0x7e for c in key):
             raise CheckError("the api_key option is not a valid key (value not shown)")

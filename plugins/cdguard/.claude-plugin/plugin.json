@@ -1,6 +1,6 @@
 {
   "name": "cdguard",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "description": "Stops Claude from installing a package version with a known-exploited vulnerability, checks the project's dependencies on request, and looks up vulnerabilities with the public CyberDetails database.",
   "author": {
     "name": "CyberDetails",
