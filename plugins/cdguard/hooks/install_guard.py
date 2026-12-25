@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CyberDetails install guard: Claude Code PreToolUse and PostToolUse hooks for Bash.
+"""cdguard, the CyberDetails install guard: Claude Code PreToolUse and PostToolUse hooks for Bash.
 
 Before Claude runs a package install that names an exact version
 (`npm install lodash@4.17.20`, `pip install requests==2.19.0`,
@@ -47,7 +47,7 @@ import urllib.request
 from typing import Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 DEFAULT_API = "https://cyberdetails.org"
 CONTACT = "contact@cyberdetails.org"  # free API keys are asked for by e-mail
 QUERY_PATH = "/api/v1/sca/query"
@@ -2290,7 +2290,7 @@ def api_base() -> str:
 
 def headers() -> Dict[str, str]:
     h = {"Content-Type": "application/json", "Accept": "application/json",
-         "User-Agent": f"cyberdetails-claude-plugin/{VERSION}"}
+         "User-Agent": f"cdguard/{VERSION}"}
     key = os.environ.get("CD_API_KEY", "").strip()
     if key:
         if len(key) > 200 or any(ord(c) < 0x21 or ord(c) > 0x7e for c in key):
@@ -2450,7 +2450,7 @@ def decide(command: str, cwd: Optional[str] = None) -> Optional[dict]:
     blocked, high = check(packages, notes)
     context = None
     if notes:
-        context = ("CyberDetails install guard did not check everything: " + "; ".join(notes)
+        context = ("cdguard did not check everything: " + "; ".join(notes)
                    + ". An unchecked package is not a clean result; `cdgate scan` on the lockfile "
                      "checks the full dependency tree.")
         if any(why == "no exact version" or why.endswith("line(s) without an exact version")

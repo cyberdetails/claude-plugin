@@ -26,9 +26,9 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: JSON files parse
         run: |
-          for f in .claude-plugin/marketplace.json plugins/cyberdetails/.claude-plugin/plugin.json \
-                   plugins/cyberdetails/hooks/hooks.json plugins/cyberdetails/.mcp.json; do
+          for f in .claude-plugin/marketplace.json plugins/cdguard/.claude-plugin/plugin.json \
+                   plugins/cdguard/hooks/hooks.json plugins/cdguard/.mcp.json; do
             python -m json.tool "$f" > /dev/null
           done
       - name: unittest
-        run: python -m unittest discover -s plugins/cyberdetails/tests
+        run: python -m unittest discover -s plugins/cdguard/tests

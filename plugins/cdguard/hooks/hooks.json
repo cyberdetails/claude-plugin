@@ -1,5 +1,5 @@
 {
-  "description": "CyberDetails install guard: checks package installs against known vulnerabilities before they run, and checks the versions an install without an exact version put in place right after it runs",
+  "description": "cdguard, the CyberDetails install guard: checks package installs against known vulnerabilities before they run, and checks the versions an install without an exact version put in place right after it runs",
   "hooks": {
     "PreToolUse": [
       {

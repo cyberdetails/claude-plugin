@@ -7,9 +7,14 @@
   "description": "CyberDetails vulnerability intelligence for Claude Code: a package install guard and an MCP connector.",
   "plugins": [
     {
-      "name": "cyberdetails",
-      "source": "./plugins/cyberdetails",
+      "name": "cdguard",
+      "source": "./plugins/cdguard",
       "description": "Stops Claude from installing a package version with a known-exploited vulnerability, and looks up vulnerabilities with the public CyberDetails database."
+    },
+    {
+      "name": "cyberdetails",
+      "source": "./plugins/cdguard",
+      "description": "Old name of cdguard, kept so existing installs keep working. New installs: cdguard@cyberdetails."
     }
   ]
 }
